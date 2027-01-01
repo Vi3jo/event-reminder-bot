@@ -443,7 +443,12 @@ async def cmd_start(message: Message) -> None:
 
 
 async def _notify_admins_new_subscription(bot: Bot, event: dict) -> None:
-    """Админам — только факт и количество, без ID и имени подписчика (см. /privacy)."""
+    """Админам — только факт и количество, без ID и имени подписчика (см. /privacy).
+
+    Отправляется только при NOTIFY_ADMINS_ON_SUB=true (по умолчанию выключено).
+    """
+    if not config.NOTIFY_ADMINS_ON_SUB:
+        return
     total = len(await db.get_subscribers(event["id"]))
     admin_note = (
         f"🔔 Новая подписка на «{html.escape(event['title'])}»\n"

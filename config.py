@@ -59,6 +59,23 @@ try:
 except ValueError as exc:
     raise SystemExit(f"TELEGRAM_PROXY некорректен: {exc}")
 
+
+def parse_bool(raw: str) -> bool:
+    """Разбирает логическое значение из .env: пусто/0/false/no/off — выключено."""
+    value = (raw or "").strip().lower()
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    if value in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"не удалось распознать значение: {raw!r}")
+
+
+# Уведомлять админов о каждой новой подписке (по умолчанию выключено).
+try:
+    NOTIFY_ADMINS_ON_SUB: bool = parse_bool(os.getenv("NOTIFY_ADMINS_ON_SUB", ""))
+except ValueError as exc:
+    raise SystemExit(f"NOTIFY_ADMINS_ON_SUB некорректен: {exc}. Используйте true или false.")
+
 DB_PATH: Path = Path(os.getenv("DB_PATH", "data/events.db"))
 
 # За сколько минут до начала события слать напоминания.

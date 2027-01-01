@@ -20,6 +20,7 @@ services:
       # DEFAULT_TZ: Europe/Moscow
       # REPO_URL: https://github.com/<username>/event-reminder-bot
       # TELEGRAM_PROXY: socks5://127.0.0.1:1080
+      # NOTIFY_ADMINS_ON_SUB: "true"  # уведомления админам о новых подписках
     volumes:
       - bot-data:/app/data
 
