@@ -90,7 +90,9 @@ def _user_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
     rows = [[KeyboardButton(text=MY_MENU_TEXT)]]
     if is_admin:
         rows.append([KeyboardButton(text=EVENTS_MENU_TEXT)])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+    # is_persistent: клиент старается не прятать клавиатуру (переключение чатов,
+    # очистка истории) — иначе после очистки она возвращается только по /start.
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
 _TEMPLATE_HINT = (
     "Не смог распознать формат. Ожидаемый шаблон:\n"
@@ -899,12 +901,15 @@ async def cmd_help(message: Message) -> None:
         f"{MY_MENU_TEXT} или /my — ваши подписки, выгрузка всех в .ics.\n"
         "🔒 /privacy — политика обработки данных.",
     ]
-    if message.from_user is not None and _is_admin(message.from_user.id):
+    is_admin = message.from_user is not None and _is_admin(message.from_user.id)
+    if is_admin:
         lines.append(
             f"{EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков, "
             "правка и отмена."
         )
-    await message.answer("\n".join(lines))
+    # Клавиатура меню возвращается и через /help — если пользователь очистил
+    # историю, у него есть путь вернуть кнопки без /start.
+    await message.answer("\n".join(lines), reply_markup=_user_menu_keyboard(is_admin))
 
 
 _EV_LINK_RE = re.compile(r"(?:^|[?&])start=ev_([A-Za-z0-9_-]{1,16})(?![A-Za-z0-9_-])")
