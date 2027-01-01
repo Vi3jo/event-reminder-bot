@@ -834,13 +834,14 @@ def _render_admin_events(
 async def show_admin_events(target: Message | CallbackQuery, page: int = 0) -> None:
     events = await db.list_upcoming_events_with_counts(db.utcnow_str())
     text, markup = _render_admin_events(events, page)
-    if isinstance(target, Message):
-        await target.answer(text, parse_mode=ParseMode.HTML)
-    elif target.message:
-        try:
-            await target.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-        except Exception:
-            pass
+    if isinstance(target, CallbackQuery):
+        if target.message:
+            try:
+                await target.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            except Exception:
+                pass
+    else:
+        await target.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith("evpage:"))
