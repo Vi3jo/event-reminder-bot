@@ -15,7 +15,8 @@ class _FakeMessage:
 
     from_user = _FakeUser()
 
-    def __init__(self) -> None:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
         self.calls: list[dict] = []
 
     async def answer(self, text, **kwargs) -> None:
@@ -46,3 +47,39 @@ async def test_admin_events_empty_list_has_no_keyboard(tmp_path, monkeypatch):
 
     assert "Будущих событий нет" in message.calls[0]["text"]
     assert message.calls[0]["reply_markup"] is None
+
+
+async def test_admin_sending_code_subscribes_instead_of_event_parse(tmp_path, monkeypatch):
+    """Код или ev_-ссылка от админа — подписка, а не «не смог распознать формат»."""
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "events.db")
+    await db.init_db()
+    subscribed: list[str] = []
+
+    async def fake_ev_start(message, code):
+        subscribed.append(code)
+
+    monkeypatch.setattr(bot, "handle_ev_start", fake_ev_start)
+
+    cases = [
+        ("AbCd1234_-", "AbCd1234_-"),
+        ("ev_Xy9Z-1", "Xy9Z-1"),
+        ("https://t.me/event_bot?start=ev_Qq2_w8", "Qq2_w8"),
+    ]
+    for text, expected in cases:
+        message = _FakeMessage(text)
+        await bot.handle_admin_text(message)
+        assert subscribed[-1] == expected
+        assert message.calls == [], "админ не должен получать шаблон вместо подписки"
+
+
+async def test_admin_garbage_still_gets_template_hint(tmp_path, monkeypatch):
+    """Обычный нераспознанный текст по-прежнему просит формат события."""
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "events.db")
+    await db.init_db()
+
+    message = _FakeMessage("привет как дела")
+    await bot.handle_admin_text(message)
+
+    assert len(message.calls) == 1
+    assert "Не смог распознать формат" in message.calls[0]["text"]
+    assert "минимум" in message.calls[0]["text"]
