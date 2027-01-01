@@ -59,6 +59,7 @@ def _too_long_fields(title: str, description: str, location: str) -> list[str]:
 
 MY_MENU_TEXT = "📋 Мои напоминания"
 EVENTS_MENU_TEXT = "📅 События"
+WIZARD_MENU_TEXT = "🪄 Мастер события"
 
 # Ссылка на репозиторий задаётся в .env (REPO_URL), чтобы не править код при публикации.
 REPO_URL = config.REPO_URL
@@ -90,6 +91,7 @@ def _user_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
     rows = [[KeyboardButton(text=MY_MENU_TEXT)]]
     if is_admin:
         rows.append([KeyboardButton(text=EVENTS_MENU_TEXT)])
+        rows.append([KeyboardButton(text=WIZARD_MENU_TEXT)])
     # is_persistent: клиент старается не прятать клавиатуру (переключение чатов,
     # очистка истории) — иначе после очистки она возвращается только по /start.
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
@@ -133,6 +135,19 @@ class ParsedEvent:
         }
 
 
+_DATETIME_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d")
+
+
+def _parse_datetime_lenient(text: str) -> datetime | None:
+    """Дата/время в любом из допустимых форматов или None."""
+    for fmt in _DATETIME_FORMATS:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
 def parse_event_text(text: str) -> ParsedEvent:
     """Разбор 'дата время | длительность | название | описание | локация | часовой пояс'.
 
@@ -145,13 +160,7 @@ def parse_event_text(text: str) -> ParsedEvent:
     if not parts or not parts[0]:
         raise ValueError("no parts")
 
-    starts_local: datetime | None = None
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            starts_local = datetime.strptime(parts[0], fmt)
-            break
-        except ValueError:
-            continue
+    starts_local = _parse_datetime_lenient(parts[0])
     if starts_local is None:
         raise ValueError("bad date")
 
@@ -206,6 +215,9 @@ _EDIT_STATE: dict[int, str] = {}
 async def handle_admin_text(message: Message) -> None:
     if message.from_user is None or message.from_user.id not in config.ADMIN_IDS:
         return
+    if message.from_user.id in _WIZARD_STATE:
+        await _wizard_answer(message)
+        return
     editing_id = _EDIT_STATE.get(message.from_user.id)
     if editing_id:
         await _apply_event_edit(message, editing_id)
@@ -221,7 +233,14 @@ async def handle_admin_text(message: Message) -> None:
     except ValueError:
         await message.answer(_TEMPLATE_HINT.format(tz=config.DEFAULT_TZ.key))
         return
+    await _create_event_and_reply(message, parsed)
 
+
+async def _create_event_and_reply(message: Message, parsed: ParsedEvent) -> None:
+    """Общий финал создания события: проверки, запись в БД, планирование и ответ.
+
+    Используется и однострочным форматом, и мастером добавления.
+    """
     if parsed.starts_utc <= datetime.now(timezone.utc):
         await message.answer("⏰ Начало события уже прошло — укажите будущие дату и время.")
         return
@@ -281,6 +300,153 @@ async def handle_admin_text(message: Message) -> None:
         f'<a href="{html.escape(gcal_link, quote=True)}">Открыть в Google Календаре</a>',
     ]
     await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+# ---------- админ: мастер создания события (вопрос за шагом) ----------
+
+# user_id -> {"step": int, "data": dict}; состояние в памяти — инстанс бота один.
+_WIZARD_STATE: dict[int, dict] = {}
+_WIZARD_SKIP = {"-", "—"}
+_WIZARD_CANCEL = {"отмена", "отмена", "/cancel"}
+
+
+def _wizard_prompt(step: int) -> str:
+    tz_key = html.escape(config.DEFAULT_TZ.key)
+    prompts = [
+        "🪄 <b>Мастер: новое событие</b> — шаг 1/6.\n\n"
+        "📅 Введите дату и время начала в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>.\n"
+        "Пример: <code>2027-01-15 19:00</code>\n\n"
+        "Отмена в любой момент: /cancel или слово «отмена».",
+        "⏱ <b>Шаг 2/6.</b> Длительность в минутах? Пример: <code>90</code>.\n"
+        "Отправьте «-», чтобы оставить 60 минут по умолчанию.",
+        "📌 <b>Шаг 3/6.</b> Как называется событие? Пример: <code>Разбор проекта</code>",
+        "📝 <b>Шаг 4/6.</b> Описание события? Отправьте «-», чтобы пропустить.",
+        "📍 <b>Шаг 5/6.</b> Локация? Пример: <code>Онлайн</code>. "
+        "Отправьте «-», чтобы пропустить.",
+        "🌍 <b>Шаг 6/6.</b> Часовой пояс события (IANA)? Пример: <code>Europe/Berlin</code>.\n"
+        f"Отправьте «-», чтобы использовать пояс бота ({tz_key}).\n"
+        "Дата и время из шага 1 будут отнесены к этому поясу.\n\n"
+        "После ответа событие будет создано.",
+    ]
+    return prompts[step]
+
+
+@router.message(F.text == WIZARD_MENU_TEXT)
+async def on_wizard_button(message: Message) -> None:
+    """Кнопка «🪄 Мастер события»: пошаговое создание вместо строки с разделителями."""
+    if message.from_user is None or not _is_admin(message.from_user.id):
+        return
+    # Правка и мастер одновременно несовместимы — одно гасит другое.
+    _EDIT_STATE.pop(message.from_user.id, None)
+    _WIZARD_STATE[message.from_user.id] = {"step": 0, "data": {}}
+    await message.answer(_wizard_prompt(0), parse_mode=ParseMode.HTML)
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel_wizard(message: Message) -> None:
+    """Выход из мастера по команде /cancel."""
+    if message.from_user is None or message.from_user.id not in _WIZARD_STATE:
+        await message.answer("Сейчас нечего отменять — мастер не запущен.")
+        return
+    _WIZARD_STATE.pop(message.from_user.id, None)
+    await message.answer("❌ Мастер отменён. Событие не создано.")
+
+
+async def _wizard_answer(message: Message) -> None:
+    """Обработка ответа на текущий вопрос мастера."""
+    if message.from_user is None:
+        return
+    user_id = message.from_user.id
+    state = _WIZARD_STATE[user_id]
+    text = (message.text or "").strip()
+    if text.lower() in _WIZARD_CANCEL:
+        _WIZARD_STATE.pop(user_id, None)
+        await message.answer("❌ Мастер отменён. Событие не создано.")
+        return
+
+    step = state["step"]
+    data = state["data"]
+    error: str | None = None
+    if step == 0:
+        starts_local = _parse_datetime_lenient(text)
+        if starts_local is None:
+            error = (
+                "Не смог распознать дату и время. Формат: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>, "
+                "пример <code>2027-01-15 19:00</code>."
+            )
+        else:
+            data["starts_local"] = starts_local
+    elif step == 1:
+        if text in _WIZARD_SKIP:
+            data["duration_min"] = 60
+        elif re.fullmatch(r"\d{1,4}", text) and int(text) > 0:
+            data["duration_min"] = int(text)
+        else:
+            error = "Нужно целое число минут (например, <code>90</code>) или «-» для 60 по умолчанию."
+    elif step == 2:
+        if not text or text in _WIZARD_SKIP:
+            error = "Название обязательно — событие не может быть безымянным."
+        elif len(text) > TITLE_MAX_LEN:
+            error = f"Название слишком длинное — лимит {TITLE_MAX_LEN} символов."
+        else:
+            data["title"] = text
+    elif step == 3:
+        if len(text) > DESCRIPTION_MAX_LEN:
+            error = f"Описание слишком длинное — лимит {DESCRIPTION_MAX_LEN} символов."
+        else:
+            data["description"] = "" if text in _WIZARD_SKIP else text
+    elif step == 4:
+        if len(text) > LOCATION_MAX_LEN:
+            error = f"Локация слишком длинная — лимит {LOCATION_MAX_LEN} символов."
+        else:
+            data["location"] = "" if text in _WIZARD_SKIP else text
+    elif step == 5:
+        if text in _WIZARD_SKIP:
+            data["tz_name"] = ""
+        else:
+            try:
+                ZoneInfo(text)
+                data["tz_name"] = text
+            except (KeyError, ValueError):
+                error = (
+                    f"Неизвестный часовой пояс «{html.escape(text)}». "
+                    "Пример: <code>Europe/Berlin</code> или «-» для пояса бота."
+                )
+
+    if error:
+        await message.answer(f"⚠️ {error}\n\n{_wizard_prompt(step)}", parse_mode=ParseMode.HTML)
+        return
+
+    state["step"] = step + 1
+    if step < 5:
+        await message.answer(_wizard_prompt(state["step"]), parse_mode=ParseMode.HTML)
+        return
+
+    _WIZARD_STATE.pop(user_id, None)
+    await _finish_wizard(message, data)
+
+
+async def _finish_wizard(message: Message, data: dict) -> None:
+    """Сборка ParsedEvent из ответов мастера и общее создание события."""
+    tz_name = data.get("tz_name", "")
+    event_tz = ZoneInfo(tz_name) if tz_name else config.DEFAULT_TZ
+    starts_local = data["starts_local"].replace(tzinfo=event_tz)
+    duration_min = data["duration_min"]
+    starts_utc = starts_local.astimezone(timezone.utc)
+    ends_utc = starts_utc + timedelta(minutes=duration_min)
+    parsed = ParsedEvent(
+        event_id="",  # заполнит _create_event_and_reply
+        title=data["title"],
+        description=data["description"],
+        location=data["location"],
+        starts_local=starts_local,
+        ends_local=starts_local + timedelta(minutes=duration_min),
+        starts_utc=starts_utc,
+        ends_utc=ends_utc,
+        duration_min=duration_min,
+        tz_name=tz_name,
+    )
+    await _create_event_and_reply(message, parsed)
 
 
 async def _apply_event_edit(message: Message, event_id: str) -> None:
@@ -383,6 +549,7 @@ async def cb_edit_prompt(callback: CallbackQuery) -> None:
         return
     if callback.from_user:
         _EDIT_STATE[callback.from_user.id] = event_id
+        _WIZARD_STATE.pop(callback.from_user.id, None)  # правка и мастер несовместимы
     tz = db.event_tz(event)
     starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
     keyboard = InlineKeyboardMarkup(
@@ -915,7 +1082,8 @@ async def cmd_help(message: Message) -> None:
     if is_admin:
         lines.append(
             f"{EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков, "
-            "правка и отмена."
+            f"правка и отмена.\n{WIZARD_MENU_TEXT} — пошаговое создание события: "
+            "бот задаёт вопросы по одному, разделители не нужны."
         )
     # Клавиатура меню возвращается и через /help — если пользователь очистил
     # историю, у него есть путь вернуть кнопки без /start.
