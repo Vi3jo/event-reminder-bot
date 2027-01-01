@@ -78,19 +78,13 @@ def _ics_escape(value: str) -> str:
     )
 
 
-def build_ics(event: dict[str, Any]) -> bytes:
-    """Валидный .ics (VCALENDAR/VEVENT + VALARM -PT30M), строки CRLF, UTF-8."""
+def _vevent_lines(event: dict[str, Any]) -> list[str]:
+    """Строки одного VEVENT (с VALARM за 30 минут) — без обёртки VCALENDAR."""
     starts = db.from_utc_str(event["starts_at_utc"])
     ends = db.from_utc_str(event["ends_at_utc"])
     now = datetime.now(timezone.utc)
     alarm_text = f"Напоминание: {event['title']}"
-
-    lines = [
-        "BEGIN:VCALENDAR",
-        "VERSION:2.0",
-        "PRODID:-//event-reminder-bot//aiogram//RU",
-        "CALSCALE:GREGORIAN",
-        "METHOD:PUBLISH",
+    return [
         "BEGIN:VEVENT",
         f"UID:{event['id']}@event-reminder-bot",
         f"DTSTAMP:{_fmt_utc(now)}",
@@ -105,7 +99,31 @@ def build_ics(event: dict[str, Any]) -> bytes:
         f"DESCRIPTION:{_ics_escape(alarm_text)}",
         "END:VALARM",
         "END:VEVENT",
+    ]
+
+
+def _wrap_vcalendar(inner_lines: list[str]) -> bytes:
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//event-reminder-bot//aiogram//RU",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+        *inner_lines,
         "END:VCALENDAR",
     ]
     folded = (_fold_line(line) for line in lines)
     return ("\r\n".join(folded) + "\r\n").encode("utf-8")
+
+
+def build_ics(event: dict[str, Any]) -> bytes:
+    """Валидный .ics (VCALENDAR/VEVENT + VALARM -PT30M), строки CRLF, UTF-8."""
+    return _wrap_vcalendar(_vevent_lines(event))
+
+
+def build_ics_multi(events: list[dict[str, Any]]) -> bytes:
+    """Один .ics со всеми событиями пользователя (для «скачать всё»)."""
+    inner: list[str] = []
+    for event in events:
+        inner.extend(_vevent_lines(event))
+    return _wrap_vcalendar(inner)

@@ -16,15 +16,27 @@ import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 
-from config import DB_PATH
+from config import DB_PATH, DEFAULT_TZ
 
 _SCHEME = "%Y-%m-%d %H:%M:%S"
 
 # Эталон допустимого event_id — тот же, что при генерации в links.py.
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+
+
+def event_tz(event: dict[str, Any]):
+    """Часовой пояс события: собственный, если задан при создании, иначе дефолтный."""
+    name = (event.get("tz") or "").strip()
+    if name:
+        try:
+            return ZoneInfo(name)
+        except (KeyError, ValueError):  # неизвестная/неустановленная таймзона — фолбэк
+            pass
+    return DEFAULT_TZ
 
 
 def _validate_event_id(event_id: Any) -> str:
@@ -52,7 +64,8 @@ CREATE TABLE IF NOT EXISTS events (
     description     TEXT NOT NULL CHECK (length(description) <= 2000),
     location        TEXT NOT NULL CHECK (length(location) <= 500),
     starts_at_utc   TEXT NOT NULL,
-    ends_at_utc     TEXT NOT NULL CHECK (ends_at_utc > starts_at_utc)
+    ends_at_utc     TEXT NOT NULL CHECK (ends_at_utc > starts_at_utc),
+    tz              TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS subscriptions (
@@ -113,9 +126,23 @@ async def create_event(event: dict[str, Any]) -> None:
     _validate_event_id(event["id"])
     async with _connect() as conn:
         await conn.execute(
-            "INSERT INTO events (id, title, description, location, starts_at_utc, ends_at_utc)"
-            " VALUES (:id, :title, :description, :location, :starts_at_utc, :ends_at_utc)",
+            "INSERT INTO events (id, title, description, location, starts_at_utc, ends_at_utc, tz)"
+            " VALUES (:id, :title, :description, :location, :starts_at_utc, :ends_at_utc, :tz)",
             event,
+        )
+        await conn.commit()
+
+
+async def update_event(event_id: str, event: dict[str, Any]) -> None:
+    """Обновляет содержимое события; перепланирование напоминаний — на вызывающей стороне."""
+    _validate_event_id(event_id)
+    async with _connect() as conn:
+        await conn.execute(
+            "UPDATE events SET title = :title, description = :description,"
+            " location = :location, starts_at_utc = :starts_at_utc,"
+            " ends_at_utc = :ends_at_utc, tz = :tz"
+            " WHERE id = :id",
+            {**event, "id": event_id},
         )
         await conn.commit()
 

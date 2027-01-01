@@ -62,7 +62,7 @@ class EventScheduler:
             self.schedule_event(event)
 
     def schedule_event(self, event: dict[str, Any]) -> None:
-        """Ставит задачи напоминаний; прошедшие моменты пропускает."""
+        """Ставит задачи напоминаний и «событие началось»; прошедшие моменты пропускает."""
         starts_utc = db.from_utc_str(event["starts_at_utc"])
         now = datetime.now(timezone.utc)
         for offset in config.REMINDER_OFFSETS_MIN:
@@ -77,15 +77,23 @@ class EventScheduler:
                 id=f"rem:{event['id']}:{offset}",
                 replace_existing=True,
             )
+        if starts_utc > now:
+            self._scheduler.add_job(
+                self.notify_event_started,
+                "date",
+                run_date=starts_utc,
+                args=[event["id"]],
+                id=f"start:{event['id']}",
+                replace_existing=True,
+            )
 
     def cancel_event(self, event_id: str) -> None:
-        """Публичная отмена всех запланированных напоминаний события."""
+        """Публичная отмена всех запланированных задач события."""
         self._cancel_event_jobs(event_id)
 
     def _cancel_event_jobs(self, event_id: str) -> None:
-        prefix = f"rem:{event_id}:"
         for job in self._scheduler.get_jobs():
-            if job.id.startswith(prefix):
+            if job.id == f"start:{event_id}" or job.id.startswith(f"rem:{event_id}:"):
                 job.remove()
 
     # ---------- рассылка ----------
@@ -129,16 +137,29 @@ class EventScheduler:
                 return
 
     def _reminder_text(self, event: dict[str, Any], offset_minutes: int, starts_utc: datetime) -> str:
-        starts_local = starts_utc.astimezone(config.DEFAULT_TZ)
+        tz = db.event_tz(event)
+        starts_local = starts_utc.astimezone(tz)
         lines = [
-            f"⏰ Напоминание: событие начнётся через {offset_minutes} мин.",
+            f"⏰ Напоминание: начнётся через {offset_minutes} мин.",
             "",
             f"📌 {html.escape(event['title'])}",
-            f"🕒 {starts_local:%d.%m.%Y %H:%M} ({config.DEFAULT_TZ.key})",
+            f"🕒 {starts_local:%d.%m.%Y %H:%M} ({tz.key})",
         ]
         if event["location"]:
             lines.append(f"📍 {html.escape(event['location'])}")
+        if offset_minutes >= 60 and event["description"]:
+            lines.append(f"📝 {html.escape(event['description'])}")
         return "\n".join(lines)
+
+    async def notify_event_started(self, event_id: str) -> None:
+        """В момент начала события пишет подписчикам (название вместо слова «событие»)."""
+        event = await db.get_event(event_id)
+        if event is None:
+            return
+        text = f"🎉 <b>{html.escape(event['title'])}</b> — начинается прямо сейчас!"
+        for user_id in await db.get_subscribers(event_id):
+            await self._send_with_retry(event_id, user_id, text, None)
+            await asyncio.sleep(0.05)  # не упираться в глобальный лимит отправки
 
     def _reminder_markup(self, event_id: str) -> InlineKeyboardMarkup | None:
         if not BOT_USERNAME:

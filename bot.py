@@ -7,6 +7,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -91,11 +92,12 @@ def _user_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
 
 _TEMPLATE_HINT = (
     "Не смог распознать формат. Ожидаемый шаблон:\n"
-    "<code>ГГГГ-ММ-ДД ЧЧ:ММ | длительность_мин | Название | Описание | Локация</code>\n"
+    "<code>ГГГГ-ММ-ДД ЧЧ:ММ | длительность_мин | Название | Описание | Локация | ЧасовойПояс</code>\n"
     "Например:\n"
     "<code>2027-01-15 19:00 | 90 | Разбор проекта | Обсуждаем архитектуру | Онлайн</code>\n"
     "Дата/время и название обязательны (время в {tz}). "
-    "Длительность по умолчанию 60 мин, описание и локация необязательны. "
+    "Длительность по умолчанию 60 мин, описание, локация и часовой пояс "
+    "(шестое поле, например Europe/Berlin) необязательны. "
     "Повторите сообщение."
 )
 
@@ -111,6 +113,7 @@ class ParsedEvent:
     starts_utc: datetime
     ends_utc: datetime
     duration_min: int
+    tz_name: str = ""
 
     def as_db_row(self) -> dict:
         return {
@@ -120,12 +123,15 @@ class ParsedEvent:
             "location": self.location,
             "starts_at_utc": db.to_utc_str(self.starts_utc),
             "ends_at_utc": db.to_utc_str(self.ends_utc),
+            "tz": self.tz_name,
         }
 
 
 def parse_event_text(text: str) -> ParsedEvent:
-    """Разбор 'дата время | длительность | название | описание | локация'.
+    """Разбор 'дата время | длительность | название | описание | локация | часовой пояс'.
 
+    Шестое поле — необязательный IANA-идентификатор таймзоны (Europe/Berlin);
+    по умолчанию время трактуется в таймзоне бота (DEFAULT_TZ).
     Бросает ValueError, если формат не распознан.
     """
     parts = [p.strip() for p in text.split("|")]
@@ -158,7 +164,17 @@ def parse_event_text(text: str) -> ParsedEvent:
     description = rest[1] if len(rest) > 1 else ""
     location = rest[2] if len(rest) > 2 else ""
 
-    starts_local = starts_local.replace(tzinfo=config.DEFAULT_TZ)
+    # Шестое поле — часовой пояс события; валидируем как IANA-идентификатор.
+    tz_name = ""
+    if len(rest) > 3:
+        tz_name = rest[3]
+        try:
+            ZoneInfo(tz_name)
+        except (KeyError, ValueError):
+            raise ValueError("bad tz")
+
+    event_tz = ZoneInfo(tz_name) if tz_name else config.DEFAULT_TZ
+    starts_local = starts_local.replace(tzinfo=event_tz)
     starts_utc = starts_local.astimezone(timezone.utc)
     ends_utc = starts_utc + timedelta(minutes=duration_min)
     return ParsedEvent(
@@ -171,13 +187,22 @@ def parse_event_text(text: str) -> ParsedEvent:
         starts_utc=starts_utc,
         ends_utc=ends_utc,
         duration_min=duration_min,
+        tz_name=tz_name,
     )
 
 
 # ---------- админ: создание события ----------
 
+# user_id -> event_id, который админ сейчас правит (в памяти: инстанс бота один).
+_EDIT_STATE: dict[int, str] = {}
+
+
 async def handle_admin_text(message: Message) -> None:
     if message.from_user is None or message.from_user.id not in config.ADMIN_IDS:
+        return
+    editing_id = _EDIT_STATE.get(message.from_user.id)
+    if editing_id:
+        await _apply_event_edit(message, editing_id)
         return
     try:
         parsed = parse_event_text(message.text or "")
@@ -213,13 +238,14 @@ async def handle_admin_text(message: Message) -> None:
     cal_link = f"https://t.me/{BOT_USERNAME}?start=cal_{parsed.event_id}"
     gcal_link = links.google_calendar_url(parsed.as_db_row())
 
+    tz_key = html.escape(parsed.starts_local.tzinfo.key)
     lines = [
         "✅ <b>Событие создано</b>",
         "",
         f"📌 <b>{html.escape(parsed.title)}</b>",
-        f"🕒 Начало: {parsed.starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})"
+        f"🕒 Начало: {parsed.starts_local:%d.%m.%Y %H:%M} ({tz_key})"
         f" — {parsed.starts_utc:%d.%m.%Y %H:%M} UTC",
-        f"⏳ Окончание: {parsed.ends_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})"
+        f"⏳ Окончание: {parsed.ends_local:%d.%m.%Y %H:%M} ({tz_key})"
         f" — {parsed.ends_utc:%d.%m.%Y %H:%M} UTC",
         f"⏱ Длительность: {parsed.duration_min} мин",
     ]
@@ -245,6 +271,151 @@ async def handle_admin_text(message: Message) -> None:
         f'<a href="{html.escape(gcal_link, quote=True)}">Открыть в Google Календаре</a>',
     ]
     await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+
+async def _apply_event_edit(message: Message, event_id: str) -> None:
+    """Применение нового текста события: админ находится в состоянии правки."""
+    if message.from_user is None:
+        return
+    user_id = message.from_user.id
+    try:
+        parsed = parse_event_text(message.text or "")
+    except ValueError:
+        await message.answer(_TEMPLATE_HINT.format(tz=config.DEFAULT_TZ.key))
+        return  # состояние сохраняем — админ может попробовать ещё раз
+
+    if parsed.starts_utc <= datetime.now(timezone.utc):
+        await message.answer("⏰ Начало события уже прошло — укажите будущие дату и время.")
+        return
+
+    too_long = _too_long_fields(parsed.title, parsed.description, parsed.location)
+    if too_long:
+        await message.answer(
+            f"Слишком длинные поля: {', '.join(too_long)}. "
+            f"Лимиты: название — {TITLE_MAX_LEN}, описание — {DESCRIPTION_MAX_LEN}, "
+            f"локация — {LOCATION_MAX_LEN} символов."
+        )
+        return
+
+    old_event = await db.get_event(event_id)
+    if old_event is None:
+        _EDIT_STATE.pop(user_id, None)
+        await message.answer("🗑 Событие, которое вы хотели изменить, уже удалено или началось.")
+        return
+
+    parsed.event_id = event_id
+    new_row = parsed.as_db_row()
+    changed_fields = [
+        name
+        for name, old_value, new_value in (
+            ("название", old_event["title"], new_row["title"]),
+            ("описание", old_event["description"], new_row["description"]),
+            ("локация", old_event["location"], new_row["location"]),
+            ("дату/время", old_event["starts_at_utc"], new_row["starts_at_utc"]),
+            ("часовой пояс", old_event.get("tz") or "", new_row["tz"]),
+        )
+        if old_value != new_value
+    ]
+    if not changed_fields:
+        _EDIT_STATE.pop(user_id, None)
+        await message.answer("ℹ️ Ничего не изменилось — событие идентично текущему.")
+        return
+
+    await db.update_event(event_id, new_row)
+    if EVENT_SCHEDULER is not None:
+        EVENT_SCHEDULER.cancel_event(event_id)
+        EVENT_SCHEDULER.schedule_event(new_row)
+    _EDIT_STATE.pop(user_id, None)
+    logger.info("Событие %s изменено: %s.", event_id, ", ".join(changed_fields))
+
+    # Уведомляем подписчиков: что было и стало (каждое в своём часовом поясе).
+    old_tz = db.event_tz(old_event)
+    new_tz = db.event_tz(new_row)
+    old_start = db.from_utc_str(old_event["starts_at_utc"]).astimezone(old_tz)
+    change_lines = [
+        "🔄 <b>Событие изменено</b>",
+        "",
+        f"📌 <b>{html.escape(new_row['title'])}</b>",
+        f"🕒 Было: {old_start:%d.%m.%Y %H:%M} ({html.escape(old_tz.key)})",
+        f"     Стало: {parsed.starts_local:%d.%m.%Y %H:%M} ({html.escape(new_tz.key)})",
+    ]
+    if new_row["location"]:
+        change_lines.append(f"📍 {html.escape(new_row['location'])}")
+    change_lines.append("\nНапоминания перепланированы — ждём вас в новое время!")
+    change_text = "\n".join(change_lines)
+
+    notified = 0
+    for subscriber_id in await db.get_subscribers(event_id):
+        try:
+            await message.bot.send_message(subscriber_id, change_text, parse_mode=ParseMode.HTML)
+            notified += 1
+        except Exception:
+            # Пользователь заблокировал бота — чистим строку подписки.
+            await db.unsubscribe(event_id, subscriber_id)
+
+    await message.answer(
+        f"✅ Событие изменено ({', '.join(changed_fields)}). "
+        f"Подписчиков уведомлено: {notified}."
+    )
+
+
+@router.callback_query(F.data.startswith("edit:"))
+async def cb_edit_prompt(callback: CallbackQuery) -> None:
+    """Шаг правки: просим админа прислать событие заново в формате шаблона."""
+    event_id = callback.data.split(":", 1)[1] if callback.data else ""
+    if not _EVENT_ID_RE.fullmatch(event_id) or not _is_admin(callback.from_user.id if callback.from_user else None):
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    event = await db.get_event(event_id)
+    if event is None:
+        await callback.answer("Событие уже удалено.", show_alert=True)
+        await show_admin_events(callback)
+        return
+    if callback.from_user:
+        _EDIT_STATE[callback.from_user.id] = event_id
+    tz = db.event_tz(event)
+    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✖️ Отменить правку", callback_data="edit_abort")]]
+    )
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"✏️ <b>Правка события</b>\n\n"
+                f"📌 <b>{html.escape(event['title'])}</b>\n"
+                f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})\n\n"
+                "Пришлите событие заново в формате шаблона — можно изменить дату и время, "
+                "название, описание, локацию и часовой пояс. Подписчики получат уведомление "
+                "об изменении.\n"
+                "Чтобы выйти — кнопка ниже или /cancel_edit.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        except Exception:
+            pass
+    await callback.answer()
+
+
+@router.callback_query(F.data == "edit_abort")
+async def cb_edit_abort(callback: CallbackQuery) -> None:
+    if callback.from_user:
+        _EDIT_STATE.pop(callback.from_user.id, None)
+    if callback.message:
+        try:
+            await callback.message.edit_text("✏️ Правка события отменена.")
+        except Exception:
+            pass
+    await callback.answer()
+
+
+@router.message(Command("cancel_edit"))
+async def cmd_cancel_edit(message: Message) -> None:
+    if message.from_user is None:
+        return
+    if _EDIT_STATE.pop(message.from_user.id, None):
+        await message.answer("✏️ Правка события отменена.")
+    else:
+        await message.answer("Сейчас нет активной правки.")
 
 
 # ---------- /start ----------
@@ -281,7 +452,8 @@ async def handle_ev_start(message: Message, event_id: str) -> None:
         return
 
     is_new = await db.subscribe(event_id, message.from_user.id)
-    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+    tz = db.event_tz(event)
+    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="Отменить напоминание", callback_data=f"unsub:{event_id}")]
@@ -290,7 +462,7 @@ async def handle_ev_start(message: Message, event_id: str) -> None:
     text = (
         f"✅ Вы подписаны на напоминание о событии\n\n"
         f"📌 <b>{html.escape(event['title'])}</b>\n"
-        f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n"
+        f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})\n"
         f"Мы напишем за 60 и за 15 минут до начала.\n\n"
         f"🔒 Ваш ID хранится только до начала события и затем удаляется. "
         f"Подробнее — /privacy."
@@ -298,6 +470,19 @@ async def handle_ev_start(message: Message, event_id: str) -> None:
     if not is_new:
         text = "ℹ️ Вы уже подписаны на это событие."
     await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
+
+    if is_new:
+        # Админам — только факт и количество, без ID и имени подписчика (см. /privacy).
+        total = len(await db.get_subscribers(event_id))
+        admin_note = (
+            f"🔔 Новая подписка на «{html.escape(event['title'])}»\n"
+            f"👥 Всего подписчиков: {total}"
+        )
+        for admin_id in config.ADMIN_IDS:
+            try:
+                await message.bot.send_message(admin_id, admin_note, parse_mode=ParseMode.HTML)
+            except Exception:
+                pass
 
 
 async def handle_cal_start(message: Message, event_id: str) -> None:
@@ -315,12 +500,12 @@ async def handle_cal_start(message: Message, event_id: str) -> None:
             [InlineKeyboardButton(text="📅 Открыть в Google Календаре", url=links.google_calendar_url(event))]
         ]
     )
-    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(db.event_tz(event))
     await message.answer_document(
         BufferedInputFile(ics_bytes, filename=f"{event_id}.ics"),
         caption=(
             f"📅 <b>{html.escape(event['title'])}</b>\n"
-            f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n"
+            f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(db.event_tz(event).key)})\n"
             "Сохраните файл и откройте его — напоминание за 30 минут будет внутри."
         ),
         parse_mode=ParseMode.HTML,
@@ -369,9 +554,10 @@ def _render_my_subscriptions(
 
     lines = ["📋 <b>Ваши напоминания</b>", ""]
     for event in subscriptions:
-        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+        tz = db.event_tz(event)
+        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
         lines.append(f"📌 <b>{html.escape(event['title'])}</b>")
-        lines.append(f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})")
+        lines.append(f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})")
         if event["location"]:
             lines.append(f"📍 {html.escape(event['location'])}")
         lines.append("")
@@ -379,9 +565,33 @@ def _render_my_subscriptions(
             [InlineKeyboardButton(text=f"🔕 Отменить: {event['title'][:32]}", callback_data=f"del:{event['id']}")]
         )
     keyboard_rows.append(
+        [InlineKeyboardButton(text="📥 Скачать все одним .ics", callback_data="icsall")]
+    )
+    keyboard_rows.append(
         [InlineKeyboardButton(text="➕ Добавить напоминание", callback_data="sub:prompt")]
     )
     return "\n".join(lines).rstrip(), InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
+
+
+@router.callback_query(F.data == "icsall")
+async def cb_ics_all(callback: CallbackQuery) -> None:
+    """«📥 Скачать все»: один .ics-файл со всеми активными подписками."""
+    await callback.answer()
+    if callback.from_user is None or callback.message is None:
+        return
+    now = datetime.now(timezone.utc)
+    events = [
+        event
+        for event in await db.get_user_subscriptions(callback.from_user.id)
+        if db.from_utc_str(event["ends_at_utc"]) > now
+    ]
+    if not events:
+        await callback.message.answer("😕 Нет активных событий, которые можно скачать.")
+        return
+    await callback.message.answer_document(
+        BufferedInputFile(links.build_ics_multi(events), filename="my_events.ics"),
+        caption=f"📅 Все ваши события ({len(events)}) в одном файле — откройте его в календаре.",
+    )
 
 
 async def show_my_subscriptions(target: Message | CallbackQuery) -> None:
@@ -439,38 +649,64 @@ async def cb_sub_prompt(callback: CallbackQuery) -> None:
         )
 
 
-# ---------- админ: список событий и отмена ----------
+# ---------- админ: список событий, правка и отмена ----------
+
+EVENTS_PAGE_SIZE = 5  # блок события ~4 строки; 5 блоков гарантированно < 4096 символов
+
 
 def _render_admin_events(
     events: list[dict],
+    page: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     if not events:
         return "📅 <b>Будущих событий нет.</b>\nОтправьте событие в формате шаблона, чтобы создать.", None
 
-    lines = [f"📅 <b>Будущие события ({len(events)})</b>", ""]
+    page_count = max(1, -(-len(events) // EVENTS_PAGE_SIZE))
+    page = max(0, min(page, page_count - 1))  # список мог уменьшиться между отрисовками
+    chunk = events[page * EVENTS_PAGE_SIZE : (page + 1) * EVENTS_PAGE_SIZE]
+
+    header = f"📅 <b>Будущие события ({len(events)})</b>"
+    if page_count > 1:
+        header += f" — стр. {page + 1}/{page_count}"
+    lines = [header, ""]
     keyboard_rows: list[list[InlineKeyboardButton]] = []
-    for index, event in enumerate(events, start=1):
-        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+    for offset, event in enumerate(chunk):
+        index = page * EVENTS_PAGE_SIZE + offset + 1
+        tz = db.event_tz(event)
+        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
         lines.append(
             f"{index}. 📌 <b>{html.escape(event['title'])}</b>"
-            f"\n    🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})"
+            f"\n    🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})"
             f"\n    👥 Подписались: <b>{event['subscribers']}</b>"
         )
         if event["location"]:
             lines.append(f"    📍 {html.escape(event['location'])}")
         lines.append("")
         keyboard_rows.append(
-            [InlineKeyboardButton(
-                text=f"❌ Отменить: {event['title'][:24]}",
-                callback_data=f"cancel:{event['id']}",
-            )]
+            [
+                InlineKeyboardButton(
+                    text=f"✏️ Изменить: {event['title'][:16]}",
+                    callback_data=f"edit:{event['id']}",
+                ),
+                InlineKeyboardButton(
+                    text=f"❌ Отменить: {event['title'][:16]}",
+                    callback_data=f"cancel:{event['id']}",
+                ),
+            ]
         )
+    if page_count > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="← Назад", callback_data=f"evpage:{page - 1}"))
+        if page < page_count - 1:
+            nav_row.append(InlineKeyboardButton(text="Вперёд →", callback_data=f"evpage:{page + 1}"))
+        keyboard_rows.append(nav_row)
     return "\n".join(lines).rstrip(), InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
 
 
-async def show_admin_events(target: Message | CallbackQuery) -> None:
+async def show_admin_events(target: Message | CallbackQuery, page: int = 0) -> None:
     events = await db.list_upcoming_events_with_counts(db.utcnow_str())
-    text, markup = _render_admin_events(events)
+    text, markup = _render_admin_events(events, page)
     if isinstance(target, Message):
         await target.answer(text, parse_mode=ParseMode.HTML)
     elif target.message:
@@ -478,6 +714,21 @@ async def show_admin_events(target: Message | CallbackQuery) -> None:
             await target.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
         except Exception:
             pass
+
+
+@router.callback_query(F.data.startswith("evpage:"))
+async def cb_events_page(callback: CallbackQuery) -> None:
+    """Пагинация админ-панели: «← Назад» / «Вперёд →»."""
+    if not _is_admin(callback.from_user.id if callback.from_user else None):
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    raw = callback.data.split(":", 1)[1] if callback.data else "0"
+    try:
+        page = int(raw)
+    except ValueError:
+        page = 0
+    await show_admin_events(callback, page)
+    await callback.answer()
 
 
 def _is_admin(user_id: int | None) -> bool:
@@ -514,7 +765,8 @@ async def cb_cancel_prompt(callback: CallbackQuery) -> None:
         return
 
     subscribers = await db.get_subscribers(event_id)
-    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+    tz = db.event_tz(event)
+    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -532,7 +784,7 @@ async def cb_cancel_prompt(callback: CallbackQuery) -> None:
             await callback.message.edit_text(
                 f"❓ <b>Отменить событие?</b>\n\n"
                 f"📌 <b>{html.escape(event['title'])}</b>\n"
-                f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n"
+                f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})\n"
                 f"👥 Подписчиков на напоминания: <b>{len(subscribers)}</b>",
                 parse_mode=ParseMode.HTML,
                 reply_markup=keyboard,
@@ -574,11 +826,12 @@ async def _cancel_event(callback: CallbackQuery, event_id: str, notify: bool) ->
     notified = 0
     if notify:
         subscriber_ids = await db.get_subscribers(event_id)
-        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+        tz = db.event_tz(event)
+        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
         cancel_text = (
             "❌ <b>Событие отменено</b>\n\n"
             f"📌 <b>{html.escape(event['title'])}</b>\n"
-            f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n\n"
+            f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})\n\n"
             "Извините за неудобства — напоминание больше не придёт."
         )
         for user_id in subscriber_ids:
@@ -621,14 +874,19 @@ async def cmd_help(message: Message) -> None:
     lines = [
         "Я бот событий и напоминаний.\n",
         "Администраторы отправляют событие в формате:\n"
-        "<code>2027-01-15 19:00 | 90 | Разбор проекта | Обсуждаем архитектуру | Онлайн</code>\n",
-        "Подписчики получают напоминания за 60 и за 15 минут до начала.",
+        "<code>2027-01-15 19:00 | 90 | Разбор проекта | Обсуждаем архитектуру | Онлайн</code>\n"
+        "Шестое поле необязательно — часовой пояс события (например, Europe/Berlin).\n",
+        "Подписчики получают напоминания за 60 и за 15 минут до начала "
+        "и сообщение в момент старта.",
         "",
-        f"📋 {MY_MENU_TEXT} или /my — ваши подписки.\n"
+        f"📋 {MY_MENU_TEXT} или /my — ваши подписки, выгрузка всех в .ics.\n"
         "🔒 /privacy — политика обработки данных.",
     ]
     if message.from_user is not None and _is_admin(message.from_user.id):
-        lines.append(f"📅 {EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков и отмена.")
+        lines.append(
+            f"📅 {EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков, "
+            "правка и отмена."
+        )
     await message.answer("\n".join(lines))
 
 
