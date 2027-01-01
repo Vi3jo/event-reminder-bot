@@ -1,7 +1,18 @@
-"""SQLite-хранилище: события и подписки (aiosqlite)."""
+"""SQLite-хранилище: события и подписки (aiosqlite).
+
+Безопасность (hardening):
+• все запросы — только со статическим текстом SQL и плейсхолдерами «?"/«:имя»
+  (никакой конкатенации пользовательских строк в SQL — защита от SQL-инъекций);
+• event_id и user_id дополнительно валидируются в Python до обращения к БД;
+• схема содержит CHECK-ограничения (применяются к новым базам);
+• на файл базы выставляются минимальные права доступа (0600, где возможно);
+• busy_timeout защищает от «database is locked» при конкурентных обращениях.
+"""
 
 from __future__ import annotations
 
+import os
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -12,21 +23,42 @@ from config import DB_PATH
 
 _SCHEME = "%Y-%m-%d %H:%M:%S"
 
+# Эталон допустимого event_id — тот же, что при генерации в links.py.
+_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
+
+
+def _validate_event_id(event_id: Any) -> str:
+    """Жёсткая проверка event_id: только [A-Za-z0-9_-], длина 1..16."""
+    if not isinstance(event_id, str) or not _EVENT_ID_RE.fullmatch(event_id):
+        raise ValueError(f"Некорректный event_id: {event_id!r}")
+    return event_id
+
+
+def _validate_user_id(user_id: Any) -> int:
+    """user_id — положительное целое число (Telegram ID)."""
+    if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
+        raise ValueError(f"Некорректный user_id: {user_id!r}")
+    return user_id
+
+
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS events (
-    id              TEXT PRIMARY KEY,
-    title           TEXT NOT NULL,
-    description     TEXT NOT NULL,
-    location        TEXT NOT NULL,
+    id              TEXT PRIMARY KEY
+                    CHECK (length(id) BETWEEN 1 AND 16
+                           AND id NOT GLOB '*[^A-Za-z0-9_-]*'),
+    title           TEXT NOT NULL CHECK (length(title) <= 200),
+    description     TEXT NOT NULL CHECK (length(description) <= 2000),
+    location        TEXT NOT NULL CHECK (length(location) <= 500),
     starts_at_utc   TEXT NOT NULL,
-    ends_at_utc     TEXT NOT NULL
+    ends_at_utc     TEXT NOT NULL CHECK (ends_at_utc > starts_at_utc)
 );
 
 CREATE TABLE IF NOT EXISTS subscriptions (
-    event_id    TEXT NOT NULL,
-    user_id     INTEGER NOT NULL,
+    event_id    TEXT NOT NULL
+                CHECK (length(event_id) BETWEEN 1 AND 16),
+    user_id     INTEGER NOT NULL CHECK (user_id > 0),
     PRIMARY KEY (event_id, user_id),
     FOREIGN KEY (event_id) REFERENCES events(id) ON DELETE CASCADE
 );
@@ -57,19 +89,27 @@ async def _connect():
     async with aiosqlite.connect(DB_PATH) as conn:
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA foreign_keys = ON")
+        await conn.execute("PRAGMA busy_timeout = 5000")
         yield conn
 
 
 async def init_db() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     async with _connect() as conn:
         await conn.executescript(SCHEMA)
         await conn.commit()
+    # Файл базы доступен только владельцу процесса (best-effort на POSIX;
+    # на Windows ntfs-права не меняются — это не ошибка).
+    try:
+        os.chmod(DB_PATH, 0o600)
+    except OSError:
+        pass
 
 
 # ---------- события ----------
 
 async def create_event(event: dict[str, Any]) -> None:
+    _validate_event_id(event["id"])
     async with _connect() as conn:
         await conn.execute(
             "INSERT INTO events (id, title, description, location, starts_at_utc, ends_at_utc)"
@@ -80,6 +120,7 @@ async def create_event(event: dict[str, Any]) -> None:
 
 
 async def get_event(event_id: str) -> dict[str, Any] | None:
+    _validate_event_id(event_id)
     async with _connect() as conn:
         cur = await conn.execute("SELECT * FROM events WHERE id = ?", (event_id,))
         row = await cur.fetchone()
@@ -87,6 +128,7 @@ async def get_event(event_id: str) -> dict[str, Any] | None:
 
 
 async def event_id_exists(event_id: str) -> bool:
+    _validate_event_id(event_id)
     async with _connect() as conn:
         cur = await conn.execute("SELECT 1 FROM events WHERE id = ?", (event_id,))
         return await cur.fetchone() is not None
@@ -133,6 +175,7 @@ async def delete_expired_events(now_str: str) -> list[str]:
 
 
 async def delete_event(event_id: str) -> None:
+    _validate_event_id(event_id)
     async with _connect() as conn:
         await conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
         await conn.commit()
@@ -142,6 +185,8 @@ async def delete_event(event_id: str) -> None:
 
 async def subscribe(event_id: str, user_id: int) -> bool:
     """Идемпотентная подписка. True — если это новая запись."""
+    _validate_event_id(event_id)
+    _validate_user_id(user_id)
     async with _connect() as conn:
         cur = await conn.execute(
             "INSERT OR IGNORE INTO subscriptions (event_id, user_id) VALUES (?, ?)",
@@ -153,6 +198,8 @@ async def subscribe(event_id: str, user_id: int) -> bool:
 
 async def unsubscribe(event_id: str, user_id: int) -> bool:
     """True — если запись существовала и была удалена."""
+    _validate_event_id(event_id)
+    _validate_user_id(user_id)
     async with _connect() as conn:
         cur = await conn.execute(
             "DELETE FROM subscriptions WHERE event_id = ? AND user_id = ?",
@@ -164,6 +211,7 @@ async def unsubscribe(event_id: str, user_id: int) -> bool:
 
 async def get_user_subscriptions(user_id: int) -> list[dict[str, Any]]:
     """Будущие события, на которые пользователь подписан (от ближайших к далёким)."""
+    _validate_user_id(user_id)
     async with _connect() as conn:
         cur = await conn.execute(
             "SELECT e.* FROM events e"
@@ -176,6 +224,7 @@ async def get_user_subscriptions(user_id: int) -> list[dict[str, Any]]:
 
 
 async def get_subscribers(event_id: str) -> list[int]:
+    _validate_event_id(event_id)
     async with _connect() as conn:
         cur = await conn.execute(
             "SELECT user_id FROM subscriptions WHERE event_id = ?", (event_id,)
