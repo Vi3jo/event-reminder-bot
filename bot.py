@@ -1003,13 +1003,13 @@ async def cmd_help(message: Message) -> None:
         "Подписчики получают напоминания за 60 и за 15 минут до начала "
         "и сообщение в момент старта.",
         "",
-        f"📋 {MY_MENU_TEXT} или /my — ваши подписки, выбор новых событий из списка, "
+        f"{MY_MENU_TEXT} или /my — ваши подписки, выбор новых событий из списка, "
         "выгрузка всех в .ics.\n"
         "🔒 /privacy — политика обработки данных.",
     ]
     if message.from_user is not None and _is_admin(message.from_user.id):
         lines.append(
-            f"📅 {EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков, "
+            f"{EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков, "
             "правка и отмена."
         )
     await message.answer("\n".join(lines))
