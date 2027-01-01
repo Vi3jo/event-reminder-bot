@@ -255,10 +255,6 @@ async def handle_admin_text(message: Message) -> None:
         lines.append(f"📝 {html.escape(parsed.description)}")
     if parsed.location:
         lines.append(f"📍 {html.escape(parsed.location)}")
-    post_md = (
-        f"[🔔 Напомнить в Telegram]({ev_link}) · "
-        f"[📅 Добавить в календарь]({cal_link})"
-    )
     lines += [
         "",
         "Напомнить в Telegram:",
@@ -267,8 +263,10 @@ async def handle_admin_text(message: Message) -> None:
         "Добавить в календарь:",
         f"<code>{cal_link}</code>",
         "",
-        "Готовая строка для поста (Markdown — вставьте в бота публикации):",
-        f"<code>{post_md}</code>",
+        "Готовая строка для поста — скопируйте её прямо из сообщения, "
+        "и в пост вставятся кликабельные ссылки:",
+        f'<a href="{html.escape(ev_link, quote=True)}">🔔 Напомнить в Telegram</a>'
+        f' · <a href="{html.escape(cal_link, quote=True)}">📅 Добавить в календарь</a>',
         "",
         f'<a href="{html.escape(gcal_link, quote=True)}">Открыть в Google Календаре</a>',
     ]
