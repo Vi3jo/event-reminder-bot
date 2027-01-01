@@ -35,6 +35,30 @@ REPO_URL: str = (
     or "https://github.com/<username>/event-reminder-bot"
 )
 
+# Прокси для выхода в Telegram API (опционально).
+# Формат: схема://[логин:пароль@]хост:порт — например
+#   http://127.0.0.1:8080  или  socks5://127.0.0.1:1080
+_PROXY_SCHEMES = ("http://", "https://", "socks4://", "socks4a://", "socks5://", "socks5h://")
+
+
+def normalize_proxy(raw: str) -> str | None:
+    """Валидирует URL прокси из .env; пустая строка означает «без прокси»."""
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if not value.startswith(_PROXY_SCHEMES):
+        raise ValueError(
+            f"неподдерживаемая схема прокси: {value!r}. "
+            f"Допустимые схемы: {', '.join(s.rstrip(':') for s in _PROXY_SCHEMES)}"
+        )
+    return value
+
+
+try:
+    TELEGRAM_PROXY: str | None = normalize_proxy(os.getenv("TELEGRAM_PROXY", ""))
+except ValueError as exc:
+    raise SystemExit(f"TELEGRAM_PROXY некорректен: {exc}")
+
 DB_PATH: Path = Path(os.getenv("DB_PATH", "data/events.db"))
 
 # За сколько минут до начала события слать напоминания.

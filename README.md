@@ -154,6 +154,21 @@ docker compose down                # остановка (данные остан
 | `DEFAULT_TZ`  | —           | `Europe/Moscow`   | Часовой пояс для ввода дат                      |
 | `DB_PATH`     | —           | `data/events.db`  | Путь к файлу SQLite                             |
 | `REPO_URL`    | —           | плейсхолдер       | Ссылка на репозиторий для не-администраторов    |
+| `TELEGRAM_PROXY` | —        | —                 | Прокси для Telegram API (http/https/socks4/socks5) |
+
+### Прокси
+
+Если Telegram API недоступен из вашей сети, укажите прокси в `.env`:
+
+```
+TELEGRAM_PROXY=http://127.0.0.1:8080
+TELEGRAM_PROXY=socks5://127.0.0.1:1080
+TELEGRAM_PROXY=socks5://login:password@127.0.0.1:1080
+```
+
+Поддерживаются схемы `http`, `https`, `socks4`, `socks4a`, `socks5`, `socks5h`;
+некорректный URL — бот не запустится и подскажет ошибку. В Docker прокси
+передаётся через тот же `.env` (compose подключает его как `env_file`).
 
 ## Формат события
 

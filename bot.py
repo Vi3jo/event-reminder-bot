@@ -7,10 +7,12 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -970,10 +972,27 @@ async def main() -> None:
 
     await db.init_db()
 
-    bot = Bot(token=config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    # Прокси (если задан) — для всех запросов к Telegram API.
+    session = (
+        AiohttpSession(proxy=config.TELEGRAM_PROXY) if config.TELEGRAM_PROXY else None
+    )
+    bot = Bot(
+        token=config.BOT_TOKEN,
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
     scheduler_module.BOT_USERNAME = BOT_USERNAME
+    if config.TELEGRAM_PROXY:
+        # Логируем без логина и пароля прокси.
+        safe_proxy = urlsplit(config.TELEGRAM_PROXY)
+        logger.info(
+            "Подключение к Telegram API через прокси %s://%s%s",
+            safe_proxy.scheme,
+            safe_proxy.hostname,
+            f":{safe_proxy.port}" if safe_proxy.port else "",
+        )
 
     dp = Dispatcher()
     dp.include_router(router)
