@@ -42,6 +42,26 @@ EVENTS_MENU_TEXT = "📅 События"
 # Ссылка на репозиторий — замените на адрес своего форка/репозитория.
 REPO_URL = "https://github.com/<username>/event-reminder-bot"
 
+PRIVACY_TEXT = (
+    "🔒 <b>Политика обработки данных</b>\n\n"
+    "<b>Что мы храним:</b>\n"
+    "• факт вашей подписки: связку «событие ↔ ваш Telegram ID»;\n"
+    "• параметры события (название, описание, локация, дата и время), "
+    "которые вы видите в афише.\n\n"
+    "<b>Чего мы НЕ храним:</b>\n"
+    "• ваши переписки с ботом, контакты, геолокацию, файлы;\n"
+    "• список подписчиков не показывается никому, даже администраторам — "
+    "только общее количество.\n\n"
+    "<b>Срок хранения:</b>\n"
+    "• данные хранятся <u>только до начала события</u>: сразу после этого событие "
+    "и все подписки на него удаляются из базы автоматически (каскадно);\n"
+    "• отписавшийся пользователь удаляется из базы немедленно.\n\n"
+    "<b>Передача третьим лицам:</b>\n"
+    "• данные не передаются и не продаются; бот работает на обычном SQLite "
+    "и не использует сторонние аналитические сервисы.\n\n"
+    "Вопросы по данных — обратитесь владельцу бота."
+)
+
 _EVENT_ATTEMPT_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4}|[|]")
 
 
@@ -207,7 +227,8 @@ async def cmd_start(message: Message) -> None:
         await message.answer(
             "👋 Привет! Этот бот создаёт ссылки-приглашения на события и напоминает подписчикам.\n\n"
             "Ссылки вида <code>ev_...</code> и <code>cal_...</code> выдаёт администратор.\n\n"
-            f"Кнопка «{MY_MENU_TEXT}» или команда /my покажет, на какие события вы подписаны.",
+            f"Кнопка «{MY_MENU_TEXT}» или команда /my покажет, на какие события вы подписаны.\n"
+            "🔒 Как мы обрабатываем данные — /privacy.",
             reply_markup=_user_menu_keyboard(is_admin),
         )
 
@@ -232,7 +253,9 @@ async def handle_ev_start(message: Message, event_id: str) -> None:
         f"✅ Вы подписаны на напоминание о событии\n\n"
         f"📌 <b>{html.escape(event['title'])}</b>\n"
         f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n"
-        f"Мы напишем за 60 и за 15 минут до начала."
+        f"Мы напишем за 60 и за 15 минут до начала.\n\n"
+        f"🔒 Ваш ID хранится только до начала события и затем удаляется. "
+        f"Подробнее — /privacy."
     )
     if not is_new:
         text = "ℹ️ Вы уже подписаны на это событие."
@@ -342,7 +365,9 @@ async def cmd_my(message: Message) -> None:
     await show_my_subscriptions(message)
 
 
-
+@router.message(Command("privacy"))
+async def cmd_privacy(message: Message) -> None:
+    await message.answer(PRIVACY_TEXT, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
 
 @router.message(F.text == MY_MENU_TEXT)
@@ -554,7 +579,8 @@ async def cmd_help(message: Message) -> None:
         "<code>2027-01-15 19:00 | 90 | Разбор проекта | Обсуждаем архитектуру | Онлайн</code>\n",
         "Подписчики получают напоминания за 60 и за 15 минут до начала.",
         "",
-        f"📋 {MY_MENU_TEXT} или /my — ваши подписки.",
+        f"📋 {MY_MENU_TEXT} или /my — ваши подписки.\n"
+        "🔒 /privacy — политика обработки данных.",
     ]
     if message.from_user is not None and _is_admin(message.from_user.id):
         lines.append(f"📅 {EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков и отмена.")
