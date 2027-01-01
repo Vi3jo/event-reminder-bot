@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    container_name: event-reminder-bot
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Внутри контейнера базу кладём в volume, а не в data/ образа
+      DB_PATH: /app/data/events.db
+    volumes:
+      - bot-data:/app/data
+
+volumes:
+  bot-data:

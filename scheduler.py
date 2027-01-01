@@ -1,0 +1,120 @@
+"""Планирование напоминаний (APScheduler) и автоудаление прошедших событий."""
+
+from __future__ import annotations
+
+import html
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+import config
+import db
+import links
+
+logger = logging.getLogger(__name__)
+
+# Устанавливается в bot.py при старте; используется для кнопок в напоминаниях.
+BOT_USERNAME: str | None = None
+
+
+class EventScheduler:
+    def __init__(self, bot: Bot) -> None:
+        self._bot = bot
+        self._scheduler = AsyncIOScheduler(timezone=timezone.utc)
+
+    async def start(self) -> None:
+        await self.reschedule_all()
+        self._scheduler.add_job(
+            self.reschedule_all,
+            "interval",
+            minutes=5,
+            id="cleanup",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+        self._scheduler.start()
+        logger.info("Планировщик запущен.")
+
+    def shutdown(self) -> None:
+        self._scheduler.shutdown(wait=False)
+
+    # ---------- планирование ----------
+
+    async def reschedule_all(self) -> None:
+        """Очистка просроченных событий + восстановление задач для будущих."""
+        now_str = db.utcnow_str()
+        removed_ids = await db.delete_expired_events(now_str)
+        for event_id in removed_ids:
+            self._cancel_event_jobs(event_id)
+            logger.info("Событие %s просрочено и удалено.", event_id)
+        for event in await db.list_future_events(db.utcnow_str()):
+            self.schedule_event(event)
+
+    def schedule_event(self, event: dict[str, Any]) -> None:
+        """Ставит задачи напоминаний; прошедшие моменты пропускает."""
+        starts_utc = db.from_utc_str(event["starts_at_utc"])
+        now = datetime.now(timezone.utc)
+        for offset in config.REMINDER_OFFSETS_MIN:
+            fire_at = starts_utc - timedelta(minutes=offset)
+            if fire_at <= now:
+                continue  # до события осталось меньше offset минут — не актуально
+            self._scheduler.add_job(
+                self.send_reminders,
+                "date",
+                run_date=fire_at,
+                args=[event["id"], offset],
+                id=f"rem:{event['id']}:{offset}",
+                replace_existing=True,
+            )
+
+    def _cancel_event_jobs(self, event_id: str) -> None:
+        prefix = f"rem:{event_id}:"
+        for job in self._scheduler.get_jobs():
+            if job.id.startswith(prefix):
+                job.remove()
+
+    # ---------- рассылка ----------
+
+    async def send_reminders(self, event_id: str, offset_minutes: int) -> None:
+        event = await db.get_event(event_id)
+        if event is None:
+            return
+        starts_utc = db.from_utc_str(event["starts_at_utc"])
+        text = self._reminder_text(event, offset_minutes, starts_utc)
+        markup = self._reminder_markup(event_id)
+
+        for user_id in await db.get_subscribers(event_id):
+            try:
+                await self._bot.send_message(user_id, text, reply_markup=markup)
+            except (TelegramForbiddenError, TelegramBadRequest):
+                # Пользователь заблокировал бота / чат недоступен — чистим подписку.
+                await db.unsubscribe(event_id, user_id)
+                logger.info("Подписка %s/%s удалена из-за ошибки доставки.", event_id, user_id)
+            except Exception:
+                logger.exception("Не удалось отправить напоминание пользователю %s.", user_id)
+
+    def _reminder_text(self, event: dict[str, Any], offset_minutes: int, starts_utc: datetime) -> str:
+        starts_local = starts_utc.astimezone(config.DEFAULT_TZ)
+        lines = [
+            f"⏰ Напоминание: событие начнётся через {offset_minutes} мин.",
+            "",
+            f"📌 {html.escape(event['title'])}",
+            f"🕒 {starts_local:%d.%m.%Y %H:%M} ({config.DEFAULT_TZ.key})",
+        ]
+        if event["location"]:
+            lines.append(f"📍 {html.escape(event['location'])}")
+        return "\n".join(lines)
+
+    def _reminder_markup(self, event_id: str) -> InlineKeyboardMarkup | None:
+        if not BOT_USERNAME:
+            return None
+        url = f"https://t.me/{BOT_USERNAME}?start=cal_{event_id}"
+        return InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="📅 Добавить в календарь", url=url)]]
+        )
