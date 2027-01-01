@@ -552,8 +552,8 @@ def _render_my_subscriptions(
     if not subscriptions:
         return (
             "У вас пока нет активных напоминаний.\n"
-            "Нажмите «➕ Добавить напоминание» — я предложу список событий, "
-            "или пришлите код события / ссылку вида <code>ev_...</code>.",
+            "Нажмите «➕ Добавить напоминание» и пришлите код события "
+            "или ссылку вида <code>ev_...</code>.",
             InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="➕ Добавить напоминание", callback_data="sub:prompt")]
@@ -645,127 +645,9 @@ async def cb_delete_from_list(callback: CallbackQuery) -> None:
     await callback.answer("Напоминание отменено.")
 
 
-SUB_MENU_PAGE_SIZE = 8  # блок события ~2 строки; 8 блоков гарантированно < 4096 символов
-
-
-def _render_subscribe_menu(
-    events: list[dict],
-    page: int = 0,
-) -> tuple[str, InlineKeyboardMarkup]:
-    if not events:
-        return (
-            "➕ <b>Подписаться на напоминание</b>\n\n"
-            "😕 Сейчас нет событий, на которые можно подписаться.\n"
-            "Если у вас есть код события или ev_-ссылка — отправьте их мне сообщением.",
-            InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="✍️ Ввести код вручную", callback_data="sub:code")]
-                ]
-            ),
-        )
-    page_count = max(1, -(-len(events) // SUB_MENU_PAGE_SIZE))
-    page = max(0, min(page, page_count - 1))  # список мог уменьшиться между отрисовками
-    chunk = events[page * SUB_MENU_PAGE_SIZE : (page + 1) * SUB_MENU_PAGE_SIZE]
-
-    header = "➕ <b>Подписаться на напоминание</b>"
-    if page_count > 1:
-        header += f" — стр. {page + 1}/{page_count}"
-    lines = [header, ""]
-    keyboard_rows: list[list[InlineKeyboardButton]] = []
-    for event in chunk:
-        tz = db.event_tz(event)
-        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
-        lines.append(
-            f"📌 <b>{html.escape(event['title'])}</b>"
-            f"\n    🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})"
-        )
-        if event["location"]:
-            lines.append(f"    📍 {html.escape(event['location'])}")
-        lines.append("")
-        keyboard_rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"🔔 {event['title'][:24]} — {starts_local:%d.%m %H:%M}",
-                    callback_data=f"sub_pick:{event['id']}",
-                )
-            ]
-        )
-    keyboard_rows.append(
-        [InlineKeyboardButton(text="✍️ Ввести код вручную", callback_data="sub:code")]
-    )
-    if page_count > 1:
-        nav_row: list[InlineKeyboardButton] = []
-        if page > 0:
-            nav_row.append(InlineKeyboardButton(text="← Назад", callback_data=f"subpage:{page - 1}"))
-        if page < page_count - 1:
-            nav_row.append(InlineKeyboardButton(text="Вперёд →", callback_data=f"subpage:{page + 1}"))
-        keyboard_rows.append(nav_row)
-    return "\n".join(lines).rstrip(), InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
-
-
-async def show_subscribe_menu(target: Message | CallbackQuery, page: int = 0) -> None:
-    """Меню выбора: все будущие события, кроме тех, на что пользователь уже подписан."""
-    if target.from_user is None:
-        return
-    subscribed = {event["id"] for event in await db.get_user_subscriptions(target.from_user.id)}
-    events = [
-        event
-        for event in await db.list_future_events(db.utcnow_str())
-        if event["id"] not in subscribed
-    ]
-    text, markup = _render_subscribe_menu(events, page)
-    if isinstance(target, Message):
-        await target.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-    elif target.message:
-        try:
-            await target.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-        except Exception:
-            pass
-
-
 @router.callback_query(F.data == "sub:prompt")
 async def cb_sub_prompt(callback: CallbackQuery) -> None:
-    """«➕ Добавить напоминание»: меню событий, на которые можно подписаться."""
-    await callback.answer()
-    await show_subscribe_menu(callback)
-
-
-@router.callback_query(F.data.startswith("subpage:"))
-async def cb_subscribe_page(callback: CallbackQuery) -> None:
-    """Пагинация меню выбора события."""
-    raw = callback.data.split(":", 1)[1] if callback.data else "0"
-    try:
-        page = int(raw)
-    except ValueError:
-        page = 0
-    await show_subscribe_menu(callback, page)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("sub_pick:"))
-async def cb_subscribe_pick(callback: CallbackQuery) -> None:
-    """Подписка по выбранному событию и возврат в меню."""
-    event_id = callback.data.split(":", 1)[1] if callback.data else ""
-    if not _EVENT_ID_RE.fullmatch(event_id) or callback.from_user is None:
-        await callback.answer("Ссылка недействительна.", show_alert=True)
-        return
-    event = await db.get_event(event_id)
-    if event is None or db.from_utc_str(event["starts_at_utc"]) <= datetime.now(timezone.utc):
-        await callback.answer("Событие уже началось или удалено.", show_alert=True)
-        await show_subscribe_menu(callback)
-        return
-    is_new = await db.subscribe(event_id, callback.from_user.id)
-    if is_new:
-        await callback.answer(f"✅ Подписаны на «{event['title'][:40]}»")
-        await _notify_admins_new_subscription(callback.bot, event)
-    else:
-        await callback.answer("ℹ️ Вы уже подписаны на это событие.")
-    await show_subscribe_menu(callback)
-
-
-@router.callback_query(F.data == "sub:code")
-async def cb_sub_code(callback: CallbackQuery) -> None:
-    """«✍️ Ввести код вручную»: запрос кода события или ev_-ссылки."""
+    """«➕ Добавить напоминание»: просим прислать код события или ev_-ссылку."""
     await callback.answer()
     if callback.message:
         await callback.message.answer(
@@ -1014,8 +896,7 @@ async def cmd_help(message: Message) -> None:
         "Подписчики получают напоминания за 60 и за 15 минут до начала "
         "и сообщение в момент старта.",
         "",
-        f"{MY_MENU_TEXT} или /my — ваши подписки, выбор новых событий из списка, "
-        "выгрузка всех в .ics.\n"
+        f"{MY_MENU_TEXT} или /my — ваши подписки, выгрузка всех в .ics.\n"
         "🔒 /privacy — политика обработки данных.",
     ]
     if message.from_user is not None and _is_admin(message.from_user.id):
@@ -1057,8 +938,7 @@ async def on_plain_text(message: Message) -> None:
         else:
             await message.answer(
                 "Чтобы подписаться, отправьте код события или ссылку вида "
-                "<code>t.me/...?start=ev_...</code>, либо нажмите /my → "
-                "«➕ Добавить напоминание» и выберите событие из списка.\n"
+                "<code>t.me/...?start=ev_...</code>.\n"
                 "Создавать события может только администратор — подробности: /whoami",
                 parse_mode=ParseMode.HTML,
             )
@@ -1075,8 +955,7 @@ def _not_admin_message(user_id: int) -> str:
         f"📦 Репозиторий: <a href=\"{html.escape(REPO_URL, quote=True)}\">event-reminder-bot</a>\n"
         "📖 Инструкция: README → раздел «🚀 Быстрый запуск своего бота»\n\n"
         "Кстати, подписаться на напоминания вы можете уже сейчас — "
-        "отправьте мне код события или ссылку <code>ev_...</code> "
-        "либо нажмите /my и выберите событие из списка."
+        "отправьте мне код события или ссылку <code>ev_...</code>, либо нажмите /my."
     )
 
 
