@@ -7,10 +7,19 @@ services:
     # build: .
     container_name: event-reminder-bot
     restart: unless-stopped
+    # Если задаёте переменные прямо в environment ниже — закомментируйте эту
+    # строку: без .env compose иначе упадёт с ошибкой «env file not found».
     env_file: .env
     environment:
       # Внутри контейнера базу кладём в volume, а не в data/ образа
       DB_PATH: /app/data/events.db
+      # Переменные можно задавать и прямо здесь (перекрывают .env).
+      # Пример: не создавать .env, а вписать значения ниже:
+      # BOT_TOKEN: "1234567890:AA..."
+      # ADMIN_IDS: "123456789,987654321"
+      # DEFAULT_TZ: Europe/Moscow
+      # REPO_URL: https://github.com/<username>/event-reminder-bot
+      # TELEGRAM_PROXY: socks5://127.0.0.1:1080
     volumes:
       - bot-data:/app/data
 
