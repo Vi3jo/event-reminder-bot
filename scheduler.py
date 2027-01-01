@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -94,14 +99,34 @@ class EventScheduler:
         markup = self._reminder_markup(event_id)
 
         for user_id in await db.get_subscribers(event_id):
+            await self._send_with_retry(event_id, user_id, text, markup)
+            await asyncio.sleep(0.05)  # не упираться в глобальный лимит отправки
+
+    async def _send_with_retry(
+        self,
+        event_id: str,
+        user_id: int,
+        text: str,
+        markup: InlineKeyboardMarkup | None,
+    ) -> None:
+        """Отправка с одной повторной попыткой при 429 (TelegramRetryAfter)."""
+        for attempt in range(2):
             try:
                 await self._bot.send_message(user_id, text, reply_markup=markup)
+                return
+            except TelegramRetryAfter as e:
+                if attempt == 0:
+                    await asyncio.sleep(min(e.retry_after, 15))
+                    continue
+                logger.warning("429 не отпустил: напоминание %s пользователю %s пропущено.", event_id, user_id)
             except (TelegramForbiddenError, TelegramBadRequest):
                 # Пользователь заблокировал бота / чат недоступен — чистим подписку.
                 await db.unsubscribe(event_id, user_id)
                 logger.info("Подписка %s/%s удалена из-за ошибки доставки.", event_id, user_id)
+                return
             except Exception:
                 logger.exception("Не удалось отправить напоминание пользователю %s.", user_id)
+                return
 
     def _reminder_text(self, event: dict[str, Any], offset_minutes: int, starts_utc: datetime) -> str:
         starts_local = starts_utc.astimezone(config.DEFAULT_TZ)

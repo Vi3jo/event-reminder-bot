@@ -43,6 +43,29 @@ def google_calendar_url(event: dict[str, Any]) -> str:
     return "https://calendar.google.com/calendar/render?" + urllib.parse.urlencode(params)
 
 
+def _fold_line(line: str, limit: int = 75) -> str:
+    """Фолдинг длинных строк по RFC 5545: продолжения начинаются с пробела.
+
+    Режем по октетам UTF-8, не разрывая символы; первая строка — до 75 октетов,
+    каждая следующая — пробел + до 74 октетов контента.
+    """
+    if len(line.encode("utf-8")) <= limit:
+        return line
+    chunks: list[bytes] = []
+    current = bytearray()
+    for char in line:
+        chunk = char.encode("utf-8")
+        capacity = limit if not chunks else limit - 1  # у продолжений — ведущий пробел
+        if len(current) + len(chunk) > capacity:
+            chunks.append(bytes(current))
+            current = bytearray(b" ")
+            current += chunk
+        else:
+            current += chunk
+    chunks.append(bytes(current))
+    return b"\r\n".join(chunks).decode("utf-8")
+
+
 def _ics_escape(value: str) -> str:
     """Экранирование по RFC 5545: \\ ; , и переводы строк."""
     return (
@@ -84,4 +107,5 @@ def build_ics(event: dict[str, Any]) -> bytes:
         "END:VEVENT",
         "END:VCALENDAR",
     ]
-    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+    folded = (_fold_line(line) for line in lines)
+    return ("\r\n".join(folded) + "\r\n").encode("utf-8")

@@ -90,6 +90,7 @@ async def _connect():
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA foreign_keys = ON")
         await conn.execute("PRAGMA busy_timeout = 5000")
+        await conn.execute("PRAGMA journal_mode = WAL")  # чтение без блокировки записи
         yield conn
 
 

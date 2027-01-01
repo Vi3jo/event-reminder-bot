@@ -36,11 +36,29 @@ EVENT_SCHEDULER: EventScheduler | None = None
 
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
 
+# Лимиты длины полей — синхронизированы с CHECK-ограничениями схемы в db.py.
+TITLE_MAX_LEN = 200
+DESCRIPTION_MAX_LEN = 2000
+LOCATION_MAX_LEN = 500
+
+
+def _too_long_fields(title: str, description: str, location: str) -> list[str]:
+    """Имена полей, превышающие лимиты схемы (для понятной подсказки админу)."""
+    return [
+        name
+        for name, value, limit in (
+            ("Название", title, TITLE_MAX_LEN),
+            ("Описание", description, DESCRIPTION_MAX_LEN),
+            ("Локация", location, LOCATION_MAX_LEN),
+        )
+        if len(value) > limit
+    ]
+
 MY_MENU_TEXT = "📋 Мои напоминания"
 EVENTS_MENU_TEXT = "📅 События"
 
-# Ссылка на репозиторий — замените на адрес своего форка/репозитория.
-REPO_URL = "https://github.com/<username>/event-reminder-bot"
+# Ссылка на репозиторий задаётся в .env (REPO_URL), чтобы не править код при публикации.
+REPO_URL = config.REPO_URL
 
 PRIVACY_TEXT = (
     "🔒 <b>Политика обработки данных</b>\n\n"
@@ -167,8 +185,26 @@ async def handle_admin_text(message: Message) -> None:
         await message.answer(_TEMPLATE_HINT.format(tz=config.DEFAULT_TZ.key))
         return
 
+    if parsed.starts_utc <= datetime.now(timezone.utc):
+        await message.answer("⏰ Начало события уже прошло — укажите будущие дату и время.")
+        return
+
+    too_long = _too_long_fields(parsed.title, parsed.description, parsed.location)
+    if too_long:
+        await message.answer(
+            f"Слишком длинные поля: {', '.join(too_long)}. "
+            f"Лимиты: название — {TITLE_MAX_LEN}, описание — {DESCRIPTION_MAX_LEN}, "
+            f"локация — {LOCATION_MAX_LEN} символов."
+        )
+        return
+
     parsed.event_id = await links.new_event_id()
-    await db.create_event(parsed.as_db_row())
+    try:
+        await db.create_event(parsed.as_db_row())
+    except Exception:
+        logger.exception("Не удалось сохранить событие.")
+        await message.answer("Не смог сохранить событие — подробности в логах бота.")
+        return
     if EVENT_SCHEDULER is not None:
         EVENT_SCHEDULER.schedule_event(parsed.as_db_row())
     logger.info("Создано событие %s: %s", parsed.event_id, parsed.title)
@@ -234,6 +270,8 @@ async def cmd_start(message: Message) -> None:
 
 
 async def handle_ev_start(message: Message, event_id: str) -> None:
+    if message.from_user is None:
+        return
     if not _EVENT_ID_RE.fullmatch(event_id):
         await message.answer("Ссылка недействительна.")
         return
@@ -242,7 +280,7 @@ async def handle_ev_start(message: Message, event_id: str) -> None:
         await message.answer("😕 Событие не найдено или уже началось.")
         return
 
-    is_new = await db.subscribe(event_id, message.from_user.id if message.from_user else 0)
+    is_new = await db.subscribe(event_id, message.from_user.id)
     starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -384,9 +422,6 @@ async def cb_delete_from_list(callback: CallbackQuery) -> None:
         return
     if callback.from_user:
         await db.unsubscribe(event_id, callback.from_user.id)
-    subscriptions = (
-        await db.get_user_subscriptions(callback.from_user.id) if callback.from_user else []
-    )
     await show_my_subscriptions(callback)
     await callback.answer("Напоминание отменено.")
 
@@ -492,14 +527,18 @@ async def cb_cancel_prompt(callback: CallbackQuery) -> None:
             [InlineKeyboardButton(text="← Назад к списку", callback_data="events_list")],
         ]
     )
-    await callback.message.edit_text(
-        f"❓ <b>Отменить событие?</b>\n\n"
-        f"📌 <b>{html.escape(event['title'])}</b>\n"
-        f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n"
-        f"👥 Подписчиков на напоминания: <b>{len(subscribers)}</b>",
-        parse_mode=ParseMode.HTML,
-        reply_markup=keyboard,
-    )
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"❓ <b>Отменить событие?</b>\n\n"
+                f"📌 <b>{html.escape(event['title'])}</b>\n"
+                f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n"
+                f"👥 Подписчиков на напоминания: <b>{len(subscribers)}</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        except Exception:
+            pass
     await callback.answer()
 
 
@@ -519,10 +558,17 @@ async def _cancel_event(callback: CallbackQuery, event_id: str, notify: bool) ->
     if not _is_admin(callback.from_user.id if callback.from_user else None):
         await callback.answer("Недействительная команда.", show_alert=True)
         return
+    # Отвечаем сразу: на обработку callback у Telegram ~15 секунд, а рассылка
+    # подписчикам может занять дольше.
+    await callback.answer("Отменяю событие…")
 
     event = await db.get_event(event_id)
     if event is None:
-        await callback.answer("Событие уже удалено.", show_alert=True)
+        if callback.message:
+            try:
+                await callback.message.edit_text("🗑 Это событие уже было удалено.")
+            except Exception:
+                pass
         return
 
     notified = 0
@@ -556,7 +602,6 @@ async def _cancel_event(callback: CallbackQuery, event_id: str, notify: bool) ->
             )
         except Exception:
             pass
-    await callback.answer("Событие отменено.")
 
 
 @router.callback_query(F.data.startswith("cancel_notify:"))
@@ -678,7 +723,9 @@ async def main() -> None:
     EVENT_SCHEDULER = EventScheduler(bot)
     await EVENT_SCHEDULER.start()
 
-    await bot.delete_webhook(drop_pending_updates=True)
+    # Pending-апдейты (например, клики по /start ev_... во время рестарта)
+    # не сбрасываем — обработаем их сразу после запуска.
+    await bot.delete_webhook(drop_pending_updates=False)
     logger.info("Бот @%s запущен (polling).", BOT_USERNAME)
     try:
         await dp.start_polling(bot)

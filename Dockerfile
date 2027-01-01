@@ -1,5 +1,9 @@
 FROM python:3.11-slim
 
+# Логи без буферизации (видны в docker logs сразу), .pyc не пишем на диск
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
 WORKDIR /app
 
 # Сначала зависимости — чтобы слой кешировался
