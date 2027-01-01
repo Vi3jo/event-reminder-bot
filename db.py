@@ -101,6 +101,21 @@ async def list_future_events(now_str: str) -> list[dict[str, Any]]:
         return [dict(row) for row in await cur.fetchall()]
 
 
+async def list_upcoming_events_with_counts(now_str: str) -> list[dict[str, Any]]:
+    """Будущие события с числом подписавшихся (поле fields e.* + subscribers)."""
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT e.*, COUNT(s.user_id) AS subscribers"
+            " FROM events e"
+            " LEFT JOIN subscriptions s ON s.event_id = e.id"
+            " WHERE e.starts_at_utc > ?"
+            " GROUP BY e.id"
+            " ORDER BY e.starts_at_utc",
+            (now_str,),
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+
 async def delete_expired_events(now_str: str) -> list[str]:
     """Удаляет все просроченные события; возвращает их id."""
     async with _connect() as conn:

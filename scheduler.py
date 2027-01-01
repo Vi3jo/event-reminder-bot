@@ -73,6 +73,10 @@ class EventScheduler:
                 replace_existing=True,
             )
 
+    def cancel_event(self, event_id: str) -> None:
+        """Публичная отмена всех запланированных напоминаний события."""
+        self._cancel_event_jobs(event_id)
+
     def _cancel_event_jobs(self, event_id: str) -> None:
         prefix = f"rem:{event_id}:"
         for job in self._scheduler.get_jobs():

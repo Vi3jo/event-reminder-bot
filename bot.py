@@ -37,6 +37,7 @@ EVENT_SCHEDULER: EventScheduler | None = None
 _EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
 
 MY_MENU_TEXT = "📋 Мои напоминания"
+EVENTS_MENU_TEXT = "📅 События"
 
 # Ссылка на репозиторий — замените на адрес своего форка/репозитория.
 REPO_URL = "https://github.com/<username>/event-reminder-bot"
@@ -44,11 +45,11 @@ REPO_URL = "https://github.com/<username>/event-reminder-bot"
 _EVENT_ATTEMPT_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4}|[|]")
 
 
-def _user_menu_keyboard() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=MY_MENU_TEXT)]],
-        resize_keyboard=True,
-    )
+def _user_menu_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
+    rows = [[KeyboardButton(text=MY_MENU_TEXT)]]
+    if is_admin:
+        rows.append([KeyboardButton(text=EVENTS_MENU_TEXT)])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 _TEMPLATE_HINT = (
     "Не смог распознать формат. Ожидаемый шаблон:\n"
@@ -202,11 +203,12 @@ async def cmd_start(message: Message) -> None:
     elif token.startswith("cal_"):
         await handle_cal_start(message, token[4:])
     else:
+        is_admin = message.from_user is not None and message.from_user.id in config.ADMIN_IDS
         await message.answer(
             "👋 Привет! Этот бот создаёт ссылки-приглашения на события и напоминает подписчикам.\n\n"
             "Ссылки вида <code>ev_...</code> и <code>cal_...</code> выдаёт администратор.\n\n"
             f"Кнопка «{MY_MENU_TEXT}» или команда /my покажет, на какие события вы подписаны.",
-            reply_markup=_user_menu_keyboard(),
+            reply_markup=_user_menu_keyboard(is_admin),
         )
 
 
@@ -340,6 +342,9 @@ async def cmd_my(message: Message) -> None:
     await show_my_subscriptions(message)
 
 
+
+
+
 @router.message(F.text == MY_MENU_TEXT)
 async def on_my_menu_button(message: Message) -> None:
     await show_my_subscriptions(message)
@@ -374,16 +379,186 @@ async def cb_sub_prompt(callback: CallbackQuery) -> None:
         )
 
 
+# ---------- админ: список событий и отмена ----------
+
+def _render_admin_events(
+    events: list[dict],
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    if not events:
+        return "📅 <b>Будущих событий нет.</b>\nОтправьте событие в формате шаблона, чтобы создать.", None
+
+    lines = [f"📅 <b>Будущие события ({len(events)})</b>", ""]
+    keyboard_rows: list[list[InlineKeyboardButton]] = []
+    for index, event in enumerate(events, start=1):
+        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+        lines.append(
+            f"{index}. 📌 <b>{html.escape(event['title'])}</b>"
+            f"\n    🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})"
+            f"\n    👥 Подписались: <b>{event['subscribers']}</b>"
+        )
+        if event["location"]:
+            lines.append(f"    📍 {html.escape(event['location'])}")
+        lines.append("")
+        keyboard_rows.append(
+            [InlineKeyboardButton(
+                text=f"❌ Отменить: {event['title'][:24]}",
+                callback_data=f"cancel:{event['id']}",
+            )]
+        )
+    return "\n".join(lines).rstrip(), InlineKeyboardMarkup(inline_keyboard=keyboard_rows)
+
+
+async def show_admin_events(target: Message | CallbackQuery) -> None:
+    events = await db.list_upcoming_events_with_counts(db.utcnow_str())
+    text, markup = _render_admin_events(events)
+    if isinstance(target, Message):
+        await target.answer(text, parse_mode=ParseMode.HTML)
+    elif target.message:
+        try:
+            await target.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            pass
+
+
+def _is_admin(user_id: int | None) -> bool:
+    return user_id is not None and user_id in config.ADMIN_IDS
+
+
+@router.message(Command("events"))
+async def cmd_events(message: Message) -> None:
+    if message.from_user is None:
+        return
+    if not _is_admin(message.from_user.id):
+        await message.answer("Эта команда доступна только администратору. Ваш ID для владельца: /whoami")
+        return
+    await show_admin_events(message)
+
+
+@router.message(F.text == EVENTS_MENU_TEXT)
+async def on_events_menu_button(message: Message) -> None:
+    if message.from_user is not None and _is_admin(message.from_user.id):
+        await show_admin_events(message)
+
+
+@router.callback_query(F.data.startswith("cancel:"))
+async def cb_cancel_prompt(callback: CallbackQuery) -> None:
+    """Шаг 1 отмены: показать выбор — уведомлять подписчиков или нет."""
+    event_id = callback.data.split(":", 1)[1] if callback.data else ""
+    if not _EVENT_ID_RE.fullmatch(event_id) or not _is_admin(callback.from_user.id if callback.from_user else None):
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    event = await db.get_event(event_id)
+    if event is None:
+        await callback.answer("Событие уже удалено.", show_alert=True)
+        await show_admin_events(callback)
+        return
+
+    subscribers = await db.get_subscribers(event_id)
+    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"📢 Отменить и уведомить ({len(subscribers)})",
+                    callback_data=f"cancel_notify:{event_id}",
+                )
+            ],
+            [InlineKeyboardButton(text="🔇 Отменить без уведомления", callback_data=f"cancel_silent:{event_id}")],
+            [InlineKeyboardButton(text="← Назад к списку", callback_data="events_list")],
+        ]
+    )
+    await callback.message.edit_text(
+        f"❓ <b>Отменить событие?</b>\n\n"
+        f"📌 <b>{html.escape(event['title'])}</b>\n"
+        f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n"
+        f"👥 Подписчиков на напоминания: <b>{len(subscribers)}</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "events_list")
+async def cb_back_to_list(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id if callback.from_user else None):
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    await show_admin_events(callback)
+    await callback.answer()
+
+
+async def _cancel_event(callback: CallbackQuery, event_id: str, notify: bool) -> None:
+    if not _EVENT_ID_RE.fullmatch(event_id):
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    if not _is_admin(callback.from_user.id if callback.from_user else None):
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+
+    event = await db.get_event(event_id)
+    if event is None:
+        await callback.answer("Событие уже удалено.", show_alert=True)
+        return
+
+    notified = 0
+    if notify:
+        subscriber_ids = await db.get_subscribers(event_id)
+        starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(config.DEFAULT_TZ)
+        cancel_text = (
+            "❌ <b>Событие отменено</b>\n\n"
+            f"📌 <b>{html.escape(event['title'])}</b>\n"
+            f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(config.DEFAULT_TZ.key)})\n\n"
+            "Извините за неудобства — напоминание больше не придёт."
+        )
+        for user_id in subscriber_ids:
+            try:
+                await callback.bot.send_message(user_id, cancel_text, parse_mode=ParseMode.HTML)
+                notified += 1
+            except Exception:
+                # Пользователь заблокировал бота — всё равно удалим строку подписки.
+                await db.unsubscribe(event_id, user_id)
+
+    await db.delete_event(event_id)
+    if EVENT_SCHEDULER is not None:
+        EVENT_SCHEDULER.cancel_event(event_id)
+
+    suffix = f" Подписчиков уведомлено: {notified}." if notify else " Уведомления не отправлялись."
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"🗑 Событие «{html.escape(event['title'])}» отменено и удалено.{suffix}",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+    await callback.answer("Событие отменено.")
+
+
+@router.callback_query(F.data.startswith("cancel_notify:"))
+async def cb_cancel_with_notify(callback: CallbackQuery) -> None:
+    await _cancel_event(callback, callback.data.split(":", 1)[1], notify=True)
+
+
+@router.callback_query(F.data.startswith("cancel_silent:"))
+async def cb_cancel_silent(callback: CallbackQuery) -> None:
+    await _cancel_event(callback, callback.data.split(":", 1)[1], notify=False)
+
+
 # ---------- команды ----------
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
-    await message.answer(
-        "Я бот событий и напоминаний.\n\n"
+    lines = [
+        "Я бот событий и напоминаний.\n",
         "Администраторы отправляют событие в формате:\n"
-        "<code>2027-01-15 19:00 | 90 | Разбор проекта | Обсуждаем архитектуру | Онлайн</code>\n\n"
-        "Подписчики получают напоминания за 60 и за 15 минут до начала."
-    )
+        "<code>2027-01-15 19:00 | 90 | Разбор проекта | Обсуждаем архитектуру | Онлайн</code>\n",
+        "Подписчики получают напоминания за 60 и за 15 минут до начала.",
+        "",
+        f"📋 {MY_MENU_TEXT} или /my — ваши подписки.",
+    ]
+    if message.from_user is not None and _is_admin(message.from_user.id):
+        lines.append(f"📅 {EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков и отмена.")
+    await message.answer("\n".join(lines))
 
 
 _EV_LINK_RE = re.compile(r"(?:^|[?&])start=ev_([A-Za-z0-9_-]{1,16})(?![A-Za-z0-9_-])")
