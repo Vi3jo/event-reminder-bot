@@ -310,25 +310,55 @@ _WIZARD_SKIP = {"-", "—"}
 _WIZARD_CANCEL = {"отмена", "отмена", "/cancel"}
 
 
-def _wizard_prompt(step: int) -> str:
+def _wizard_prompt(step: int, data: dict | None = None) -> str:
     tz_key = html.escape(config.DEFAULT_TZ.key)
     prompts = [
         "🪄 <b>Мастер: новое событие</b> — шаг 1/6.\n\n"
         "📅 Введите дату и время начала в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>.\n"
         "Пример: <code>2027-01-15 19:00</code>\n\n"
-        "Отмена в любой момент: /cancel или слово «отмена».",
-        "⏱ <b>Шаг 2/6.</b> Длительность в минутах? Пример: <code>90</code>.\n"
-        "Отправьте «-», чтобы оставить 60 минут по умолчанию.",
-        "📌 <b>Шаг 3/6.</b> Как называется событие? Пример: <code>Разбор проекта</code>",
-        "📝 <b>Шаг 4/6.</b> Описание события? Отправьте «-», чтобы пропустить.",
+        "Отмена в любой момент: /cancel или кнопка ❌ Отменить.",
+        "📌 <b>Шаг 2/6.</b> Как называется событие? Пример: <code>Разбор проекта</code>\n\n"
+        "Отмена: /cancel или кнопка ❌ ниже.",
+        "⏱ <b>Шаг 3/6.</b> Длительность в минутах? Пример: <code>90</code>.\n"
+        "Отправьте «-» или нажмите ⏭, чтобы оставить 60 минут по умолчанию.",
+        "📝 <b>Шаг 4/6.</b> Описание события? Отправьте «-» или нажмите ⏭, чтобы пропустить.",
         "📍 <b>Шаг 5/6.</b> Локация? Пример: <code>Онлайн</code>. "
-        "Отправьте «-», чтобы пропустить.",
+        "Отправьте «-» или нажмите ⏭, чтобы пропустить.",
         "🌍 <b>Шаг 6/6.</b> Часовой пояс события (IANA)? Пример: <code>Europe/Berlin</code>.\n"
-        f"Отправьте «-», чтобы использовать пояс бота ({tz_key}).\n"
-        "Дата и время из шага 1 будут отнесены к этому поясу.\n\n"
-        "После ответа событие будет создано.",
+        f"Отправьте «-» или нажмите ⏭, чтобы использовать пояс бота ({tz_key}).\n\n"
+        "Дата и время из шага 1 будут отнесены к этому поясу.",
     ]
-    return prompts[step]
+    prompt = prompts[step]
+    if step >= 2 and data is not None:
+        prompt += "\n\n" + _wizard_defaults_line(data)
+    return prompt
+
+
+def _wizard_defaults_line(data: dict) -> str:
+    """Что «💾 Сохранить» использует для уже заполненных и оставшихся полей."""
+    duration_min = data.get("duration_min", 60)
+    description = html.escape(data.get("description") or "не задано")
+    location = html.escape(data.get("location") or "не задано")
+    tz_name = data.get("tz_name", "")
+    tz = html.escape(tz_name) if tz_name else f"{html.escape(config.DEFAULT_TZ.key)} (бот)"
+    return (
+        "💾 «Сохранить» — создать событие прямо сейчас с текущими значениями: "
+        f"{duration_min} мин · описание: {description} · локация: {location} · пояс: {tz}."
+    )
+
+
+def _wizard_keyboard(step: int) -> InlineKeyboardMarkup:
+    """Кнопки вопроса: с первого необязательного шага — сохранить/пропустить, на всех — отмена."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if step >= 2:
+        rows.append(
+            [
+                InlineKeyboardButton(text="💾 Сохранить", callback_data="wiz:save"),
+                InlineKeyboardButton(text="⏭ Пропустить вопрос", callback_data="wiz:skip"),
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="❌ Отменить", callback_data="wiz:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.message(F.text == WIZARD_MENU_TEXT)
@@ -339,7 +369,9 @@ async def on_wizard_button(message: Message) -> None:
     # Правка и мастер одновременно несовместимы — одно гасит другое.
     _EDIT_STATE.pop(message.from_user.id, None)
     _WIZARD_STATE[message.from_user.id] = {"step": 0, "data": {}}
-    await message.answer(_wizard_prompt(0), parse_mode=ParseMode.HTML)
+    await message.answer(
+        _wizard_prompt(0), parse_mode=ParseMode.HTML, reply_markup=_wizard_keyboard(0)
+    )
 
 
 @router.message(Command("cancel"))
@@ -377,19 +409,19 @@ async def _wizard_answer(message: Message) -> None:
         else:
             data["starts_local"] = starts_local
     elif step == 1:
-        if text in _WIZARD_SKIP:
-            data["duration_min"] = 60
-        elif re.fullmatch(r"\d{1,4}", text) and int(text) > 0:
-            data["duration_min"] = int(text)
-        else:
-            error = "Нужно целое число минут (например, <code>90</code>) или «-» для 60 по умолчанию."
-    elif step == 2:
         if not text or text in _WIZARD_SKIP:
             error = "Название обязательно — событие не может быть безымянным."
         elif len(text) > TITLE_MAX_LEN:
             error = f"Название слишком длинное — лимит {TITLE_MAX_LEN} символов."
         else:
             data["title"] = text
+    elif step == 2:
+        if text in _WIZARD_SKIP:
+            data["duration_min"] = 60
+        elif re.fullmatch(r"\d{1,4}", text) and int(text) > 0:
+            data["duration_min"] = int(text)
+        else:
+            error = "Нужно целое число минут (например, <code>90</code>) или «-» для 60 по умолчанию."
     elif step == 3:
         if len(text) > DESCRIPTION_MAX_LEN:
             error = f"Описание слишком длинное — лимит {DESCRIPTION_MAX_LEN} символов."
@@ -414,16 +446,28 @@ async def _wizard_answer(message: Message) -> None:
                 )
 
     if error:
-        await message.answer(f"⚠️ {error}\n\n{_wizard_prompt(step)}", parse_mode=ParseMode.HTML)
+        await message.answer(
+            f"⚠️ {error}\n\n{_wizard_prompt(step, data)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_wizard_keyboard(step),
+        )
         return
 
-    state["step"] = step + 1
-    if step < 5:
-        await message.answer(_wizard_prompt(state["step"]), parse_mode=ParseMode.HTML)
-        return
+    await _wizard_advance_to(message, step + 1, data, user_id)
 
+
+async def _wizard_advance_to(target: Message, step: int, data: dict, user_id: int) -> None:
+    """Переход к следующему шагу мастера (step — уже увеличенный номер вопроса)."""
+    if step < 6:  # вопросы 0..5; после шестого — создание события
+        _WIZARD_STATE[user_id]["step"] = step
+        await target.answer(
+            _wizard_prompt(step, data),
+            parse_mode=ParseMode.HTML,
+            reply_markup=_wizard_keyboard(step),
+        )
+        return
     _WIZARD_STATE.pop(user_id, None)
-    await _finish_wizard(message, data)
+    await _finish_wizard(target, data)
 
 
 async def _finish_wizard(message: Message, data: dict) -> None:
@@ -447,6 +491,75 @@ async def _finish_wizard(message: Message, data: dict) -> None:
         tz_name=tz_name,
     )
     await _create_event_and_reply(message, parsed)
+
+
+@router.callback_query(F.data == "wiz:cancel")
+async def cb_wizard_cancel(callback: CallbackQuery) -> None:
+    """Кнопка «❌ Отменить» — есть на всех шагах мастера."""
+    if callback.from_user is None:
+        return
+    if callback.from_user.id not in _WIZARD_STATE:
+        await callback.answer("Мастер уже завершён.", show_alert=True)
+        return
+    _WIZARD_STATE.pop(callback.from_user.id, None)
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer("❌ Мастер отменён. Событие не создано.")
+
+
+@router.callback_query(F.data == "wiz:skip")
+async def cb_wizard_skip(callback: CallbackQuery) -> None:
+    """Кнопка «⏭ Пропустить вопрос» — то же, что отправить «-»."""
+    if callback.from_user is None:
+        return
+    user_id = callback.from_user.id
+    if user_id not in _WIZARD_STATE:
+        await callback.answer("Мастер уже завершён.", show_alert=True)
+        return
+    state = _WIZARD_STATE[user_id]
+    step = state["step"]
+    data = state["data"]
+    if step == 2:
+        data["duration_min"] = 60
+    elif step == 3:
+        data["description"] = ""
+    elif step == 4:
+        data["location"] = ""
+    elif step == 5:
+        data["tz_name"] = ""
+    else:
+        await callback.answer("Этот шаг обязателен.", show_alert=True)
+        return
+    await callback.answer()
+    if callback.message:
+        await _wizard_advance_to(callback.message, step + 1, data, user_id)
+
+
+@router.callback_query(F.data == "wiz:save")
+async def cb_wizard_save(callback: CallbackQuery) -> None:
+    """Кнопка «💾 Сохранить»: создать событие сразу, недозаполненные поля — дефолты."""
+    if callback.from_user is None:
+        return
+    user_id = callback.from_user.id
+    if user_id not in _WIZARD_STATE:
+        await callback.answer("Мастер уже завершён.", show_alert=True)
+        return
+    state = _WIZARD_STATE[user_id]
+    if "starts_local" not in state["data"] or "title" not in state["data"]:
+        # Кнопка могла остаться на старом сообщении — обязательные поля не заполнены.
+        await callback.answer("Сначала укажите дату/время и название.", show_alert=True)
+        return
+    _WIZARD_STATE.pop(user_id)
+    defaults = {"duration_min": 60, "description": "", "location": "", "tz_name": ""}
+    defaults.update(state["data"])  # уже введённые значения важнее дефолтов
+    await callback.answer()
+    if callback.message:
+        await _finish_wizard(callback.message, defaults)
 
 
 async def _apply_event_edit(message: Message, event_id: str) -> None:
@@ -1083,7 +1196,8 @@ async def cmd_help(message: Message) -> None:
         lines.append(
             f"{EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков, "
             f"правка и отмена.\n{WIZARD_MENU_TEXT} — пошаговое создание события: "
-            "бот задаёт вопросы по одному, разделители не нужны."
+            "сначала обязательные поля (дата/время и название), потом необязательные — "
+            "с кнопками «Сохранить» и «Пропустить вопрос»."
         )
     # Клавиатура меню возвращается и через /help — если пользователь очистил
     # историю, у него есть путь вернуть кнопки без /start.
