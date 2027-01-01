@@ -1,6 +1,10 @@
 services:
   bot:
-    build: .
+    # Готовый образ из GHCR — CI собирает его при каждом push в main.
+    # Для своего форка: замените vi3jo на свой логин GitHub
+    # или закомментируйте image и раскомментируйте build.
+    image: ghcr.io/vi3jo/event-reminder-bot:main
+    # build: .
     container_name: event-reminder-bot
     restart: unless-stopped
     env_file: .env

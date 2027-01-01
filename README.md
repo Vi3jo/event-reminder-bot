@@ -104,10 +104,16 @@ python bot.py
 
 ```bash
 cp .env.example .env               # заполните BOT_TOKEN и ADMIN_IDS
-docker compose up -d --build
+docker compose up -d               # скачает готовый образ из GHCR
 docker compose logs -f             # логи
 docker compose down                # остановка (данные останутся в volume bot-data)
+docker compose pull && docker compose up -d   # обновить до свежего образа
 ```
+
+Образ `ghcr.io/vi3jo/event-reminder-bot:main` собирается в CI при каждом push
+в `main`. Для своего форка замените логин `vi3jo` в `compose.yaml` на свой или
+закомментируйте `image:` и раскомментируйте `build: .` — тогда образ соберётся
+локально.
 
 База в контейнере хранится в именованном volume `bot-data`, контейнер работает
 от непривилегированного пользователя и перезапускается автоматически.
@@ -134,7 +140,8 @@ docker compose down                # остановка (данные остан
    ```
 
 4. **Запустите** — локально (`pip install -r requirements.txt && python bot.py`)
-   или в контейнере (`docker compose up -d --build`).
+   или в контейнере (`docker compose up -d`; для форка — соберите образ локально,
+   см. «Docker Compose» выше).
 
 Готово: бот сразу принимает от вас события и выдаёт deep links для постов.
 Никаких платных сервисов и веб-серверов не нужно.
