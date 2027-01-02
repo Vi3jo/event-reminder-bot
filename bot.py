@@ -399,6 +399,148 @@ async def cmd_revoke(message: Message) -> None:
         await message.answer("Такого кода нет (или он уже истёк). Активные коды: /invites")
 
 
+def _render_organizers(
+    organizers: list[dict], owner_id: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["👥 <b>Организаторы</b>", ""]
+    rows: list[list[InlineKeyboardButton]] = []
+    for i, org in enumerate(organizers, start=1):
+        created_local = db.from_utc_str(org["created_at"]).astimezone(config.DEFAULT_TZ)
+        mark = " — <b>владелец</b>" if org["user_id"] == owner_id else ""
+        lines.append(
+            f"{i}. <code>{org['user_id']}</code>, с {created_local:%d.%m.%Y %H:%M}{mark}"
+        )
+        if org["user_id"] != owner_id:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"❌ Убрать {org['user_id']}",
+                        callback_data=f"orgdel:{org['user_id']}",
+                    )
+                ]
+            )
+    lines += ["", "Убирать организаторов может только владелец."]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(Command("organizers"))
+async def cmd_organizers(message: Message) -> None:
+    """Владелец (первый организатор) видит список и убирает приглашённых."""
+    if message.from_user is None:
+        return
+    owner_id = await db.get_organizer_id()
+    if owner_id is None or message.from_user.id != owner_id:
+        await message.answer("🔒 Список организаторов доступен только владельцу бота.")
+        return
+    text, markup = _render_organizers(await db.list_organizer_details(), owner_id)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("orgdel:"))
+async def cb_org_delete_prompt(callback: CallbackQuery) -> None:
+    """Шаг 1 удаления организатора: подтверждение."""
+    if callback.from_user is None or callback.data is None:
+        return
+    owner_id = await db.get_organizer_id()
+    if owner_id is None or callback.from_user.id != owner_id:
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    raw = callback.data.split(":", 1)[1]
+    if not raw.isdigit():
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    target_id = int(raw)
+    if target_id == owner_id or target_id not in _organizers:
+        await callback.answer("Такого организатора нет.", show_alert=True)
+        return
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🗑 Да, убрать", callback_data=f"orgdel_yes:{target_id}"
+                ),
+                InlineKeyboardButton(text="Отмена", callback_data="orgdel_no"),
+            ]
+        ]
+    )
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"Убрать организатора <code>{target_id}</code>?\n"
+                "Он потеряет доступ к созданию и правке событий "
+                "(подписки на напоминания сохранятся).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=keyboard,
+            )
+        except Exception:
+            pass
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("orgdel_yes:"))
+async def cb_org_delete_yes(callback: CallbackQuery) -> None:
+    """Шаг 2 удаления организатора: подтверждающее нажатие."""
+    if callback.from_user is None or callback.data is None:
+        return
+    owner_id = await db.get_organizer_id()
+    if owner_id is None or callback.from_user.id != owner_id:
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    raw = callback.data.split(":", 1)[1]
+    if not raw.isdigit():
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    target_id = int(raw)
+    if not await db.remove_organizer(target_id):
+        await callback.answer("Такого организатора нет.", show_alert=True)
+        return
+    _organizers.discard(target_id)
+    # Незавершённые диалоги удалённого больше не актуальны.
+    _EDIT_STATE.pop(target_id, None)
+    _EDIT_FIELD_STATE.pop(target_id, None)
+    _WIZARD_STATE.pop(target_id, None)
+    logger.info("Организатор user_id=%s убран владельзом", target_id)
+    try:
+        await callback.bot.send_message(
+            target_id,
+            "❗ Вас убрали как организатора этого бота.\n"
+            "Подписки на напоминания событий сохранены — вы продолжали "
+            "их получать.",
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        pass  # пользователь мог заблокировать бота — не ошибка
+    text, markup = _render_organizers(await db.list_organizer_details(), owner_id)
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=markup
+            )
+        except Exception:
+            pass
+    await callback.answer("Организатор убран.")
+
+
+@router.callback_query(F.data == "orgdel_no")
+async def cb_org_delete_no(callback: CallbackQuery) -> None:
+    """Отмена удаления: возвращаемся к списку организаторов."""
+    if callback.from_user is None:
+        return
+    owner_id = await db.get_organizer_id()
+    if owner_id is None or callback.from_user.id != owner_id:
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    text, markup = _render_organizers(await db.list_organizer_details(), owner_id)
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=markup
+            )
+        except Exception:
+            pass
+    await callback.answer()
+
+
 async def handle_admin_text(message: Message) -> None:
     if not _is_admin(message.from_user.id if message.from_user else None):
         return
@@ -1639,7 +1781,9 @@ async def cmd_help(message: Message) -> None:
             f"{EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков, "
             f"правка и отмена.\n{WIZARD_MENU_TEXT} — пошаговое создание события: "
             "сначала обязательные поля (дата/время и название), потом необязательные — "
-            "с кнопками «Сохранить» и «Пропустить вопрос»."
+            "с кнопками «Сохранить» и «Пропустить вопрос».\n"
+            "/invite — одноразовый код-приглашение для нового организатора; "
+            "/organizers — список организаторов (владелец может убрать приглашённых)."
         )
     # Клавиатура меню возвращается и через /help — если пользователь очистил
     # историю, у него есть путь вернуть кнопки без /start.

@@ -22,9 +22,13 @@ class _FakeMessage:
         self.from_user = _FakeUser(user_id)
         self.bot = _FakeBot()
         self.calls: list[dict] = []
+        self.edits: list[dict] = []
 
     async def answer(self, text, **kwargs) -> None:
         self.calls.append({"text": text, **kwargs})
+
+    async def edit_text(self, text, **kwargs) -> None:
+        self.edits.append({"text": text, **kwargs})
 
     @property
     def last_text(self) -> str:
@@ -36,6 +40,7 @@ class _FakeCallback:
         self.data = data
         self.from_user = _FakeUser(user_id)
         self.message = _FakeMessage()
+        self.bot = _FakeBot()
         self.answers: list[dict] = []
 
     async def answer(self, *args, **kwargs) -> None:
@@ -307,3 +312,91 @@ async def test_invite_commands_reject_non_organizer(tmp_path, monkeypatch):
         message = _FakeMessage("/invite", user_id=777)
         await cmd(message)
         assert "только организаторам" in message.last_text
+
+
+# ---------- владелец убирает приглашённых организаторов ----------
+
+async def test_remove_organizer_db_refuses_owner(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    await db.add_organizer(ORGANIZER_ID)
+    await db.add_organizer(555444333)
+    # Владелец (первый зарегистрированный) удалению не подлежит.
+    assert await db.remove_organizer(ORGANIZER_ID) is False
+    assert await db.list_organizers() == [ORGANIZER_ID, 555444333]
+    # Приглашённого удалить можно.
+    assert await db.remove_organizer(555444333) is True
+    assert await db.list_organizers() == [ORGANIZER_ID]
+    # Повторное удаление — False.
+    assert await db.remove_organizer(555444333) is False
+
+
+async def test_organizers_command_rejects_non_owner(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    bot._organizers.update({ORGANIZER_ID, 555444333})
+    message = _FakeMessage("/organizers", user_id=555444333)  # организатор, но не владелец
+    await bot.cmd_organizers(message)
+    assert "владельцу" in message.last_text
+    assert 555444333 in bot._organizers  # ничего не убрали
+
+
+async def test_owner_lists_and_removes_invited_organizer(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    await db.add_organizer(ORGANIZER_ID)  # владелец — первый в БД
+    bot._organizers.update({ORGANIZER_ID, 555444333})
+    await db.add_organizer(555444333)  # приглашённый тоже есть в БД
+
+    listing = _FakeMessage("/organizers", user_id=ORGANIZER_ID)
+    await bot.cmd_organizers(listing)
+    assert "Организаторы" in listing.last_text
+    assert "владелец" in listing.last_text
+    # Кнопка удаления есть только у не-владельца.
+    buttons = listing.calls[-1]["reply_markup"].inline_keyboard
+    assert len(buttons) == 1
+    assert buttons[0][0].callback_data == "orgdel:555444333"
+
+    # Шаг 1: подтверждение.
+    prompt = _FakeCallback("orgdel:555444333", user_id=ORGANIZER_ID)
+    await bot.cb_org_delete_prompt(prompt)
+    assert "Убрать организатора" in prompt.message.edits[-1]["text"]
+
+    # Шаг 2: подтверждающее нажатие — организатор удалён.
+    confirm = _FakeCallback("orgdel_yes:555444333", user_id=ORGANIZER_ID)
+    await bot.cb_org_delete_yes(confirm)
+    assert 555444333 not in bot._organizers
+    assert await db.list_organizers() == [ORGANIZER_ID]
+    assert "Организатор убран" in confirm.answers[-1].get("args", ("",))[0]
+
+    # Отмена возвращает список без изменений.
+    bot._organizers.add(666777)
+    await db.add_organizer(666777)
+    cancel = _FakeCallback("orgdel_no", user_id=ORGANIZER_ID)
+    await bot.cb_org_delete_no(cancel)
+    assert 666777 in bot._organizers
+
+
+async def test_owner_cannot_remove_self_via_callback(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    bot._organizers.add(ORGANIZER_ID)
+    await db.add_organizer(ORGANIZER_ID)
+    callback = _FakeCallback("orgdel_yes:111222333", user_id=ORGANIZER_ID)
+    await bot.cb_org_delete_yes(callback)
+    assert ORGANIZER_ID in bot._organizers
+    assert await db.list_organizers() == [ORGANIZER_ID]
+
+
+async def test_non_owner_cannot_remove_via_callback(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    await db.add_organizer(ORGANIZER_ID)  # владелец — первый в БД
+    await db.add_organizer(555444333)
+    bot._organizers.update({ORGANIZER_ID, 555444333})
+    callback = _FakeCallback("orgdel_yes:555444333", user_id=ORGANIZER_ID)
+    # Владелец жмёт удалить другого — можно; а не-владелец — нет:
+    await bot.cb_org_delete_yes(callback)
+    assert 555444333 not in bot._organizers
+
+    bot._organizers.add(555444333)
+    await db.add_organizer(555444333)
+    rogue = _FakeCallback("orgdel_yes:111222333", user_id=555444333)
+    await bot.cb_org_delete_yes(rogue)
+    assert rogue.answers[-1].get("show_alert") is True
+    assert ORGANIZER_ID in bot._organizers

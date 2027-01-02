@@ -340,6 +340,34 @@ async def claim_unowned_events(owner_id: int) -> int:
         return cur.rowcount
 
 
+async def list_organizer_details() -> list[dict[str, Any]]:
+    """Организаторы с датой регистрации, первые зарегистрированные первыми."""
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT user_id, created_at FROM organizers ORDER BY rowid"
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+
+async def remove_organizer(user_id: int) -> bool:
+    """Удаляет организатора. владельца-первопроходца не трогает.
+
+    False — если организатора нет или это первый (владелец): его удаление
+    лишило бы бота единственного пути восстановления управления.
+    """
+    _validate_user_id(user_id)
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT user_id FROM organizers ORDER BY rowid LIMIT 1"
+        )
+        first = await cur.fetchone()
+        if first is None or int(first[0]) == user_id:
+            return False
+        cur = await conn.execute("DELETE FROM organizers WHERE user_id = ?", (user_id,))
+        await conn.commit()
+        return cur.rowcount == 1
+
+
 # ---------- приглашения ----------
 
 async def create_invite(code: str, created_by: int, expires_at: str) -> None:
