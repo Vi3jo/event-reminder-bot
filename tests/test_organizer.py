@@ -54,13 +54,14 @@ async def test_get_organizer_id_none_before_registration(tmp_path, monkeypatch):
     assert await db.get_organizer_id() is None
 
 
-async def test_add_organizer_only_first_wins(tmp_path, monkeypatch):
+async def test_add_multiple_organizers(tmp_path, monkeypatch):
     await _init_db(tmp_path, monkeypatch)
     assert await db.add_organizer(ORGANIZER_ID) is True
-    assert await db.get_organizer_id() == ORGANIZER_ID
-    # Второй организатор отклоняется: бот закрепляется за первым.
-    assert await db.add_organizer(555444333) is False
-    assert await db.get_organizer_id() == ORGANIZER_ID
+    assert await db.add_organizer(555444333) is True
+    assert await db.list_organizers() == [ORGANIZER_ID, 555444333]
+    # Повторная регистрация того же id отклоняется.
+    assert await db.add_organizer(ORGANIZER_ID) is False
+    assert await db.list_organizers() == [ORGANIZER_ID, 555444333]
 
 
 async def test_claim_unowned_events_assigns_first_organizer(tmp_path, monkeypatch):
@@ -151,14 +152,15 @@ async def test_register_correct_code(tmp_path, monkeypatch):
     assert events["Old1"]["owner_id"] == 777
 
 
-async def test_register_closed_when_organizer_exists(tmp_path, monkeypatch):
+async def test_founding_code_rejected_once_organizer_exists(tmp_path, monkeypatch):
+    """Учредительный код из .env работает только пока организаторов нет."""
     await _init_db(tmp_path, monkeypatch)
     monkeypatch.setattr(config, "ORGANIZER_CODE", "secret-code")
     bot._organizers.clear()
     await db.add_organizer(ORGANIZER_ID)
     message = _FakeMessage("/register secret-code", user_id=777)
     await bot.cmd_register(message)
-    assert "регистрация закрыта" in message.last_text
+    assert "Неверный или использованный код" in message.last_text
     assert 777 not in bot._organizers
 
 
@@ -214,33 +216,94 @@ async def test_created_event_gets_owner(tmp_path, monkeypatch):
     assert events[0]["owner_id"] == ORGANIZER_ID
 
 
-# ---------- чужие события не редактируются и не отменяются ----------
+# ---------- события общие: любой организатор правит и отменяет ----------
 
-async def test_edit_prompt_rejects_foreign_event(tmp_path, monkeypatch):
+async def test_second_organizer_can_edit_foreign_event(tmp_path, monkeypatch):
     await _init_db(tmp_path, monkeypatch)
-    bot._organizers.add(ORGANIZER_ID)
-    await db.create_event(make_event(id="Foreign", owner_id=555444333))
-    callback = _FakeCallback("edit:Foreign", user_id=ORGANIZER_ID)
+    bot._organizers.update({ORGANIZER_ID, 555444333})
+    await db.create_event(make_event(id="Theirs", owner_id=555444333))
+    callback = _FakeCallback("edit:Theirs", user_id=ORGANIZER_ID)
     await bot.cb_edit_prompt(callback)
-    assert ORGANIZER_ID not in bot._EDIT_STATE
-    assert callback.answers[0].get("show_alert") is True
+    assert bot._EDIT_STATE.get(ORGANIZER_ID) == "Theirs"
+    assert callback.answers[-1].get("show_alert") is None
 
 
-async def test_cancel_prompt_rejects_foreign_event(tmp_path, monkeypatch):
+async def test_second_organizer_can_cancel_foreign_event(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    bot._organizers.update({ORGANIZER_ID, 555444333})
+    await db.create_event(make_event(id="Theirs", owner_id=555444333))
+    callback = _FakeCallback("cancel_silent:Theirs", user_id=ORGANIZER_ID)
+    await bot._cancel_event(callback, "Theirs", notify=False)
+    assert await db.get_event("Theirs") is None
+
+
+async def test_non_organizer_cannot_edit_or_cancel(tmp_path, monkeypatch):
     await _init_db(tmp_path, monkeypatch)
     bot._organizers.add(ORGANIZER_ID)
-    await db.create_event(make_event(id="Foreign", owner_id=555444333))
-    callback = _FakeCallback("cancel:Foreign", user_id=ORGANIZER_ID)
-    await bot.cb_cancel_prompt(callback)
+    await db.create_event(make_event(id="Any", owner_id=ORGANIZER_ID))
+    callback = _FakeCallback("edit:Any", user_id=777)  # 777 — не организатор
+    await bot.cb_edit_prompt(callback)
     assert callback.answers[0].get("show_alert") is True
-    # Событие чужого организатора осталось на месте.
-    assert await db.get_event("Foreign") is not None
+    assert 777 not in bot._EDIT_STATE
 
 
-async def test_cancel_actions_reject_foreign_event(tmp_path, monkeypatch):
+# ---------- приглашения: /invite, /register по коду, /revoke ----------
+
+async def test_invite_then_register_second_organizer(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
     await _init_db(tmp_path, monkeypatch)
     bot._organizers.add(ORGANIZER_ID)
-    await db.create_event(make_event(id="Foreign", owner_id=555444333))
-    callback = _FakeCallback("cancel_silent:Foreign", user_id=ORGANIZER_ID)
-    await bot._cancel_event(callback, "Foreign", notify=False)
-    assert await db.get_event("Foreign") is not None
+    invite_message = _FakeMessage("/invite", user_id=ORGANIZER_ID)
+    await bot.cmd_invite(invite_message)
+    code = invite_message.last_text.split("<code>")[1].split("</code>")[0]
+
+    expires_at = db.to_utc_str(datetime.now(timezone.utc) + timedelta(hours=24))
+    invites = await db.list_invites()
+    assert len(invites) == 1
+    assert invites[0]["code"] == code
+    assert invites[0]["expires_at"] == expires_at or invites[0]["expires_at"] >= db.utcnow_str()
+
+    new_message = _FakeMessage(f"/register {code}", user_id=555444333)
+    await bot.cmd_register(new_message)
+    assert "зарегистрированы как организатор" in new_message.last_text
+    assert 555444333 in bot._organizers
+    # Код одноразовый: повторная регистрация по нему не проходит.
+    repeat = _FakeMessage(f"/register {code}", user_id=888999)
+    await bot.cmd_register(repeat)
+    assert 888999 not in bot._organizers
+    assert await db.list_invites() == []
+
+
+async def test_register_with_expired_invite_rejected(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    bot._organizers.add(ORGANIZER_ID)
+    await db.create_invite("expired-code", ORGANIZER_ID, "2020-01-01 00:00:00")
+    message = _FakeMessage("/register expired-code", user_id=777)
+    await bot.cmd_register(message)
+    assert "истёк" in message.last_text
+    assert 777 not in bot._organizers
+    # Истёкший код убран из таблицы.
+    assert await db.list_invites() == []
+
+
+async def test_revoke_invite(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    bot._organizers.add(ORGANIZER_ID)
+    await db.create_invite("doomed", ORGANIZER_ID, "2999-01-01 00:00:00")
+    message = _FakeMessage("/revoke doomed", user_id=ORGANIZER_ID)
+    await bot.cmd_revoke(message)
+    assert "отозвано" in message.last_text
+    assert await db.list_invites() == []
+    after = _FakeMessage("/register doomed", user_id=777)
+    await bot.cmd_register(after)
+    assert 777 not in bot._organizers
+
+
+async def test_invite_commands_reject_non_organizer(tmp_path, monkeypatch):
+    await _init_db(tmp_path, monkeypatch)
+    bot._organizers.add(ORGANIZER_ID)
+    for cmd in (bot.cmd_invite, bot.cmd_invites, bot.cmd_revoke):
+        message = _FakeMessage("/invite", user_id=777)
+        await cmd(message)
+        assert "только организаторам" in message.last_text

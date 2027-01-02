@@ -75,9 +75,16 @@ CREATE TABLE IF NOT EXISTS organizers (
     created_at  TEXT NOT NULL
 );
 
--- Таблица-одиночка: индекс по константе не даст вставить вторую строку,
--- даже если две команды /register обработаются одновременно.
-CREATE UNIQUE INDEX IF NOT EXISTS organizers_single ON organizers ((1));
+-- Одноразовые коды-приглашения: организатор выдаёт код через /invite,
+-- новый организатор гасит его командой /register <код>. Строка удаляется
+-- при использовании, срок жизни проверяется по expires_at (UTC).
+CREATE TABLE IF NOT EXISTS invites (
+    code        TEXT PRIMARY KEY
+                CHECK (length(code) BETWEEN 6 AND 32),
+    created_by  INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    expires_at  TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS subscriptions (
     event_id    TEXT NOT NULL
@@ -122,6 +129,9 @@ async def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     async with _connect() as conn:
         await conn.executescript(SCHEMA)
+        # Базы, созданные при единственном организаторе: индекс-ограничитель
+        # больше не нужен — организаторов может быть несколько.
+        await conn.execute("DROP INDEX IF EXISTS organizers_single")
         # Старые базы: колонка owner_id добавляется, если её ещё нет
         # (события без владельца затем назначаются организатору при регистрации).
         cur = await conn.execute("PRAGMA table_info(events)")
@@ -288,23 +298,25 @@ async def get_subscribers(event_id: str) -> list[int]:
         return [row[0] for row in await cur.fetchall()]
 
 
-# ---------- организатор ----------
+# ---------- организаторы ----------
+
+async def list_organizers() -> list[int]:
+    """Telegram ID всех организаторов (в порядке регистрации)."""
+    async with _connect() as conn:
+        cur = await conn.execute("SELECT user_id FROM organizers ORDER BY rowid")
+        return [int(row[0]) for row in await cur.fetchall()]
+
 
 async def get_organizer_id() -> int | None:
-    """Telegram ID единственного организатора или None, если регистрации ещё не было."""
-    async with _connect() as conn:
-        cur = await conn.execute("SELECT user_id FROM organizers ORDER BY rowid LIMIT 1")
-        row = await cur.fetchone()
-        return int(row[0]) if row else None
+    """Первый зарегистрированный организатор или None (для первичной регистрации)."""
+    organizers = await list_organizers()
+    return organizers[0] if organizers else None
 
 
 async def add_organizer(user_id: int) -> bool:
-    """Регистрирует организатора. False — если бот уже закреплён за другим."""
+    """Добавляет организатора. False — если он уже организатор."""
     _validate_user_id(user_id)
     async with _connect() as conn:
-        cur = await conn.execute("SELECT 1 FROM organizers LIMIT 1")
-        if await cur.fetchone() is not None:
-            return False
         try:
             await conn.execute(
                 "INSERT INTO organizers (user_id, created_at) VALUES (?, ?)",
@@ -312,7 +324,7 @@ async def add_organizer(user_id: int) -> bool:
             )
             await conn.commit()
         except sqlite3.IntegrityError:
-            # Гонка: пока мы читали таблицу, регистрация прошла одновременно.
+            # Уже зарегистрирован (или гонка двух /register подряд).
             return False
         return True
 
@@ -326,3 +338,64 @@ async def claim_unowned_events(owner_id: int) -> int:
         )
         await conn.commit()
         return cur.rowcount
+
+
+# ---------- приглашения ----------
+
+async def create_invite(code: str, created_by: int, expires_at: str) -> None:
+    """Сохраняет одноразовый код-приглашение; заодно чистит истёкшие."""
+    _validate_user_id(created_by)
+    async with _connect() as conn:
+        await conn.execute("DELETE FROM invites WHERE expires_at <= ?", (utcnow_str(),))
+        await conn.execute(
+            "INSERT INTO invites (code, created_by, created_at, expires_at)"
+            " VALUES (?, ?, ?, ?)",
+            (code, created_by, utcnow_str(), expires_at),
+        )
+        await conn.commit()
+
+
+async def get_invite(code: str) -> dict[str, Any] | None:
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "SELECT code, created_by, created_at, expires_at FROM invites WHERE code = ?",
+            (code,),
+        )
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def consume_invite(code: str) -> bool:
+    """Гасит код, только если он ещё не истёк. True — приглашение было активным.
+
+    Удаление с проверкой срока одним запросом: две одновременные регистрации
+    по одному коду оставят организатором только одного (второй DELETE
+    получит rowcount = 0).
+    """
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "DELETE FROM invites WHERE code = ? AND expires_at > ?",
+            (code, utcnow_str()),
+        )
+        await conn.commit()
+        return cur.rowcount == 1
+
+
+async def list_invites() -> list[dict[str, Any]]:
+    """Активные (неистёкшие) приглашения; истёкшие удаляются."""
+    async with _connect() as conn:
+        await conn.execute("DELETE FROM invites WHERE expires_at <= ?", (utcnow_str(),))
+        await conn.commit()
+        cur = await conn.execute(
+            "SELECT code, created_by, created_at, expires_at FROM invites"
+            " ORDER BY created_at",
+        )
+        return [dict(row) for row in await cur.fetchall()]
+
+
+async def revoke_invite(code: str) -> bool:
+    """Отзывает приглашение. True — если код существовал."""
+    async with _connect() as conn:
+        cur = await conn.execute("DELETE FROM invites WHERE code = ?", (code,))
+        await conn.commit()
+        return cur.rowcount == 1
