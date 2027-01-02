@@ -10,16 +10,11 @@ load_dotenv()
 
 BOT_TOKEN: str = os.getenv("BOT_TOKEN", "").strip()
 
-try:
-    ADMIN_IDS: frozenset[int] = frozenset(
-        int(part)
-        for part in os.getenv("ADMIN_IDS", "").replace(";", ",").split(",")
-        if part.strip()
-    )
-except ValueError:
-    raise SystemExit(
-        "ADMIN_IDS содержит нечисловой ID. Проверьте .env: ID — это числа через запятую."
-    )
+# Код регистрации единственного организатора бота. Списка админов больше нет:
+# первый, кто пришлёт /register с этим кодом, становится организатором, и его
+# события видны и редактируются только им. Пустой код означает «регистрация
+# закрыта» — бот работает только на подписку, создавать события нельзя.
+ORGANIZER_CODE: str = os.getenv("ORGANIZER_CODE", "").strip()
 
 try:
     DEFAULT_TZ = ZoneInfo(os.getenv("DEFAULT_TZ", "Europe/Moscow").strip() or "Europe/Moscow")

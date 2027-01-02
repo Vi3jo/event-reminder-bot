@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -65,8 +66,18 @@ CREATE TABLE IF NOT EXISTS events (
     location        TEXT NOT NULL CHECK (length(location) <= 500),
     starts_at_utc   TEXT NOT NULL,
     ends_at_utc     TEXT NOT NULL CHECK (ends_at_utc > starts_at_utc),
-    tz              TEXT NOT NULL DEFAULT ''
+    tz              TEXT NOT NULL DEFAULT '',
+    owner_id        INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS organizers (
+    user_id     INTEGER PRIMARY KEY CHECK (user_id > 0),
+    created_at  TEXT NOT NULL
+);
+
+-- Таблица-одиночка: индекс по константе не даст вставить вторую строку,
+-- даже если две команды /register обработаются одновременно.
+CREATE UNIQUE INDEX IF NOT EXISTS organizers_single ON organizers ((1));
 
 CREATE TABLE IF NOT EXISTS subscriptions (
     event_id    TEXT NOT NULL
@@ -111,6 +122,12 @@ async def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     async with _connect() as conn:
         await conn.executescript(SCHEMA)
+        # Старые базы: колонка owner_id добавляется, если её ещё нет
+        # (события без владельца затем назначаются организатору при регистрации).
+        cur = await conn.execute("PRAGMA table_info(events)")
+        columns = {row[1] for row in await cur.fetchall()}
+        if "owner_id" not in columns:
+            await conn.execute("ALTER TABLE events ADD COLUMN owner_id INTEGER")
         await conn.commit()
     # Файл базы доступен только владельцу процесса (best-effort на POSIX;
     # на Windows ntfs-права не меняются — это не ошибка).
@@ -126,8 +143,10 @@ async def create_event(event: dict[str, Any]) -> None:
     _validate_event_id(event["id"])
     async with _connect() as conn:
         await conn.execute(
-            "INSERT INTO events (id, title, description, location, starts_at_utc, ends_at_utc, tz)"
-            " VALUES (:id, :title, :description, :location, :starts_at_utc, :ends_at_utc, :tz)",
+            "INSERT INTO events (id, title, description, location, starts_at_utc,"
+            " ends_at_utc, tz, owner_id)"
+            " VALUES (:id, :title, :description, :location, :starts_at_utc,"
+            " :ends_at_utc, :tz, :owner_id)",
             event,
         )
         await conn.commit()
@@ -171,18 +190,27 @@ async def list_future_events(now_str: str) -> list[dict[str, Any]]:
         return [dict(row) for row in await cur.fetchall()]
 
 
-async def list_upcoming_events_with_counts(now_str: str) -> list[dict[str, Any]]:
-    """Будущие события с числом подписавшихся (поле fields e.* + subscribers)."""
+async def list_upcoming_events_with_counts(
+    now_str: str, owner_id: int | None = None
+) -> list[dict[str, Any]]:
+    """Будущие события с числом подписавшихся (поле fields e.* + subscribers).
+
+    owner_id — показывать только события организатора (админ-панель);
+    None — все события (служебные цели; пользовательским обработчикам так нельзя).
+    """
+    query = (
+        "SELECT e.*, COUNT(s.user_id) AS subscribers"
+        " FROM events e"
+        " LEFT JOIN subscriptions s ON s.event_id = e.id"
+        " WHERE e.starts_at_utc > ?"
+    )
+    params: list[Any] = [now_str]
+    if owner_id is not None:
+        query += " AND e.owner_id = ?"
+        params.append(owner_id)
+    query += " GROUP BY e.id ORDER BY e.starts_at_utc"
     async with _connect() as conn:
-        cur = await conn.execute(
-            "SELECT e.*, COUNT(s.user_id) AS subscribers"
-            " FROM events e"
-            " LEFT JOIN subscriptions s ON s.event_id = e.id"
-            " WHERE e.starts_at_utc > ?"
-            " GROUP BY e.id"
-            " ORDER BY e.starts_at_utc",
-            (now_str,),
-        )
+        cur = await conn.execute(query, params)
         return [dict(row) for row in await cur.fetchall()]
 
 
@@ -258,3 +286,43 @@ async def get_subscribers(event_id: str) -> list[int]:
             "SELECT user_id FROM subscriptions WHERE event_id = ?", (event_id,)
         )
         return [row[0] for row in await cur.fetchall()]
+
+
+# ---------- организатор ----------
+
+async def get_organizer_id() -> int | None:
+    """Telegram ID единственного организатора или None, если регистрации ещё не было."""
+    async with _connect() as conn:
+        cur = await conn.execute("SELECT user_id FROM organizers ORDER BY rowid LIMIT 1")
+        row = await cur.fetchone()
+        return int(row[0]) if row else None
+
+
+async def add_organizer(user_id: int) -> bool:
+    """Регистрирует организатора. False — если бот уже закреплён за другим."""
+    _validate_user_id(user_id)
+    async with _connect() as conn:
+        cur = await conn.execute("SELECT 1 FROM organizers LIMIT 1")
+        if await cur.fetchone() is not None:
+            return False
+        try:
+            await conn.execute(
+                "INSERT INTO organizers (user_id, created_at) VALUES (?, ?)",
+                (user_id, utcnow_str()),
+            )
+            await conn.commit()
+        except sqlite3.IntegrityError:
+            # Гонка: пока мы читали таблицу, регистрация прошла одновременно.
+            return False
+        return True
+
+
+async def claim_unowned_events(owner_id: int) -> int:
+    """Назначает организатору события без владельца (базы со старой схемы)."""
+    _validate_user_id(owner_id)
+    async with _connect() as conn:
+        cur = await conn.execute(
+            "UPDATE events SET owner_id = ? WHERE owner_id IS NULL", (owner_id,)
+        )
+        await conn.commit()
+        return cur.rowcount

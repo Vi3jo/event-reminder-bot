@@ -16,11 +16,11 @@ services:
       # Переменные можно задавать и прямо здесь (перекрывают .env).
       # Пример: не создавать .env, а вписать значения ниже:
       # BOT_TOKEN: "1234567890:AA..."
-      # ADMIN_IDS: "123456789,987654321"
+      # ORGANIZER_CODE: "длинный-случайный-код"
       # DEFAULT_TZ: Europe/Moscow
       # REPO_URL: https://github.com/<username>/event-reminder-bot
       # TELEGRAM_PROXY: socks5://127.0.0.1:1080
-      # NOTIFY_ADMINS_ON_SUB: "true"  # уведомления админам о новых подписках
+      # NOTIFY_ADMINS_ON_SUB: "true"  # уведомления организатору о новых подписках
     volumes:
       - bot-data:/app/data
 

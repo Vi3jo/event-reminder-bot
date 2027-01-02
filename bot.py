@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import hmac
 import logging
 import re
 from dataclasses import dataclass
@@ -217,9 +218,90 @@ _EDIT_STATE: dict[int, str] = {}
 # user_id -> ключ поля, которое админ правит поштучно (см. _EDIT_FIELDS).
 _EDIT_FIELD_STATE: dict[int, str] = {}
 
+# Зарегистрированный организатор (единственный). Источник истины — таблица
+# organizers в БД; в памяти — копия для быстрых синхронных проверок _is_admin.
+# Заполняется при старте (load_organizers) и командой /register.
+_organizers: set[int] = set()
+
+
+def _is_admin(user_id: int | None) -> bool:
+    return user_id is not None and user_id in _organizers
+
+
+async def load_organizers() -> None:
+    """Загружает организатора из БД в память (вызывается при старте бота)."""
+    _organizers.clear()
+    organizer_id = await db.get_organizer_id()
+    if organizer_id is not None:
+        _organizers.add(organizer_id)
+
+
+def _no_organizer_text() -> str:
+    """Первый запуск: организатора ещё нет — объясняем, как зарегистрироваться."""
+    return (
+        "👋 Привет! Этот бот создаёт ссылки-приглашения на события и напоминает подписчикам.\n\n"
+        "⚙️ Бот ещё не привязан к организатору — создание событий закрыто.\n"
+        "Чтобы стать организатором:\n"
+        "1. Откройте .env на сервере с ботом и скопируйте значение ORGANIZER_CODE;\n"
+        "2. Отправьте команду: <code>/register код</code> — например, "
+        "<code>/register dl4x8k2m9p</code>.\n\n"
+        "Подписываться на напоминания можно уже сейчас: отправьте код события "
+        "или ссылку вида <code>t.me/...?start=ev_...</code>.\n"
+        "🔒 Как мы обрабатываем данные — /privacy."
+    )
+
+
+@router.message(Command("register"))
+async def cmd_register(message: Message) -> None:
+    """Регистрация единственного организатора по секретному коду из .env."""
+    if message.from_user is None:
+        return
+    user_id = message.from_user.id
+    if _is_admin(user_id):
+        await message.answer("✅ Вы уже зарегистрированы как организатор этого бота.")
+        return
+    if await db.get_organizer_id() is not None:
+        await message.answer("Бот уже закреплён за организатором — регистрация закрыта.")
+        return
+    if not config.ORGANIZER_CODE:
+        await message.answer(
+            "Код регистрации не задан: укажите ORGANIZER_CODE в .env на сервере, "
+            "перезапустите бота и повторите /register <код>."
+        )
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    code = parts[1].strip() if len(parts) == 2 else ""
+    # Сравниваем в bytes: compare_digest не принимает строки spo не-ASCII.
+    if not code or not hmac.compare_digest(
+        code.encode("utf-8"), config.ORGANIZER_CODE.encode("utf-8")
+    ):
+        await message.answer(
+            "Неверный код регистрации. Возьмите его из ORGANIZER_CODE в .env на сервере."
+        )
+        return
+    try:
+        registered = await db.add_organizer(user_id)
+        claimed = await db.claim_unowned_events(user_id)
+    except Exception:
+        logger.exception("Не удалось зарегистрировать организатора.")
+        await message.answer("Не смог сохранить регистрацию — подробности в логах бота.")
+        return
+    if not registered:  # гонка: пока мы читали БД, регистрация прошла другим
+        await message.answer("Бот уже закреплён за организатором — регистрация закрыта.")
+        return
+    _organizers.add(user_id)
+    logger.info("Зарегистрирован организатор user_id=%s", user_id)
+    note = f" Старые события без владельца назначены вам: {claimed}." if claimed else ""
+    await message.answer(
+        "✅ Вы зарегистрированы как организатор: создавайте события строкой, "
+        f"через /events или мастер.{note}\n"
+        "Чужие события вам не показываются и не выдаются.",
+        reply_markup=_user_menu_keyboard(True),
+    )
+
 
 async def handle_admin_text(message: Message) -> None:
-    if message.from_user is None or message.from_user.id not in config.ADMIN_IDS:
+    if not _is_admin(message.from_user.id if message.from_user else None):
         return
     if message.from_user.id in _WIZARD_STATE:
         await _wizard_answer(message)
@@ -265,14 +347,15 @@ async def _create_event_and_reply(message: Message, parsed: ParsedEvent) -> None
         return
 
     parsed.event_id = await links.new_event_id()
+    row = {**parsed.as_db_row(), "owner_id": message.from_user.id if message.from_user else None}
     try:
-        await db.create_event(parsed.as_db_row())
+        await db.create_event(row)
     except Exception:
         logger.exception("Не удалось сохранить событие.")
         await message.answer("Не смог сохранить событие — подробности в логах бота.")
         return
     if EVENT_SCHEDULER is not None:
-        EVENT_SCHEDULER.schedule_event(parsed.as_db_row())
+        EVENT_SCHEDULER.schedule_event(row)
     logger.info("Создано событие %s: %s", parsed.event_id, parsed.title)
 
     ev_link = f"https://t.me/{BOT_USERNAME}?start=ev_{parsed.event_id}"
@@ -900,6 +983,9 @@ async def cb_edit_prompt(callback: CallbackQuery) -> None:
         await callback.answer("Событие уже удалено.", show_alert=True)
         await show_admin_events(callback)
         return
+    if event.get("owner_id") != (callback.from_user.id if callback.from_user else None):
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
     if callback.from_user:
         _EDIT_STATE[callback.from_user.id] = event_id
         _EDIT_FIELD_STATE.pop(callback.from_user.id, None)
@@ -973,7 +1059,11 @@ async def cmd_start(message: Message) -> None:
     elif token.startswith("cal_"):
         await handle_cal_start(message, token[4:])
     else:
-        is_admin = message.from_user is not None and message.from_user.id in config.ADMIN_IDS
+        if not _organizers:
+            # Первый запуск: организатора ещё нет — показываем инструкцию регистрации.
+            await message.answer(_no_organizer_text(), parse_mode=ParseMode.HTML)
+            return
+        is_admin = _is_admin(message.from_user.id if message.from_user else None)
         await message.answer(
             "👋 Привет! Этот бот создаёт ссылки-приглашения на события и напоминает подписчикам.\n\n"
             "Ссылки вида <code>ev_...</code> и <code>cal_...</code> выдаёт администратор.\n\n"
@@ -995,9 +1085,9 @@ async def _notify_admins_new_subscription(bot: Bot, event: dict) -> None:
         f"🔔 Новая подписка на «{html.escape(event['title'])}»\n"
         f"👥 Всего подписчиков: {total}"
     )
-    for admin_id in config.ADMIN_IDS:
+    for organizer_id in sorted(_organizers):
         try:
-            await bot.send_message(admin_id, admin_note, parse_mode=ParseMode.HTML)
+            await bot.send_message(organizer_id, admin_note, parse_mode=ParseMode.HTML)
         except Exception:
             pass
 
@@ -1257,7 +1347,9 @@ def _render_admin_events(
 
 
 async def show_admin_events(target: Message | CallbackQuery, page: int = 0) -> None:
-    events = await db.list_upcoming_events_with_counts(db.utcnow_str())
+    # Организатор видит только свои события.
+    user_id = target.from_user.id if target.from_user else None
+    events = await db.list_upcoming_events_with_counts(db.utcnow_str(), user_id)
     text, markup = _render_admin_events(events, page)
     if isinstance(target, CallbackQuery):
         if target.message:
@@ -1282,10 +1374,6 @@ async def cb_events_page(callback: CallbackQuery) -> None:
         page = 0
     await show_admin_events(callback, page)
     await callback.answer()
-
-
-def _is_admin(user_id: int | None) -> bool:
-    return user_id is not None and user_id in config.ADMIN_IDS
 
 
 @router.message(Command("events"))
@@ -1315,6 +1403,9 @@ async def cb_cancel_prompt(callback: CallbackQuery) -> None:
     if event is None:
         await callback.answer("Событие уже удалено.", show_alert=True)
         await show_admin_events(callback)
+        return
+    if event.get("owner_id") != (callback.from_user.id if callback.from_user else None):
+        await callback.answer("Недействительная команда.", show_alert=True)
         return
 
     subscribers = await db.get_subscribers(event_id)
@@ -1374,6 +1465,9 @@ async def _cancel_event(callback: CallbackQuery, event_id: str, notify: bool) ->
                 await callback.message.edit_text("🗑 Это событие уже было удалено.")
             except Exception:
                 pass
+        return
+    if event.get("owner_id") != (callback.from_user.id if callback.from_user else None):
+        await callback.answer("Недействительная команда.", show_alert=True)
         return
 
     notified = 0
@@ -1445,7 +1539,13 @@ async def cmd_help(message: Message) -> None:
         "🔒 /privacy — политика обработки данных.",
     ]
     is_admin = message.from_user is not None and _is_admin(message.from_user.id)
-    if is_admin:
+    if not _organizers:
+        lines.append(
+            "⚙️ Бот ещё не привязан к организатору — создание событий закрыто. "
+            "Владелец: возьмите код из ORGANIZER_CODE в .env на сервере и отправьте "
+            "<code>/register код</code>."
+        )
+    elif is_admin:
         lines.append(
             f"{EVENTS_MENU_TEXT} или /events — список событий, счётчик подписчиков, "
             f"правка и отмена.\n{WIZARD_MENU_TEXT} — пошаговое создание события: "
@@ -1477,7 +1577,7 @@ def extract_event_code(text: str) -> str | None:
 async def on_plain_text(message: Message) -> None:
     if message.from_user is None:
         return
-    if message.from_user.id in config.ADMIN_IDS:
+    if message.from_user.id in _organizers:
         await handle_admin_text(message)
     else:
         code = extract_event_code(message.text or "")
@@ -1489,19 +1589,32 @@ async def on_plain_text(message: Message) -> None:
             await message.answer(
                 "Чтобы подписаться, отправьте код события или ссылку вида "
                 "<code>t.me/...?start=ev_...</code>.\n"
-                "Создавать события может только администратор — подробности: /whoami",
+                "Создавать события может только организатор бота — подробности: /whoami",
                 parse_mode=ParseMode.HTML,
             )
 
 
 def _not_admin_message(user_id: int) -> str:
+    if not _organizers:
+        return (
+            "⛔️ Бот ещё не привязан к организатору, поэтому создавать события "
+            "сейчас нельзя.\n\n"
+            "Если вы владелец этого бота — зарегистрируйтесь: возьмите код из "
+            "ORGANIZER_CODE в .env на сервере и отправьте <code>/register код</code>. "
+            "Подробности: /help.\n\n"
+            "💡 Либо разверните своего бота — это бесплатно и занимает пару минут:\n"
+            f"📦 Репозиторий: <a href=\"{html.escape(REPO_URL, quote=True)}\">event-reminder-bot</a>\n"
+            "📖 Инструкция: README → раздел «🚀 Быстрый запуск своего бота»\n\n"
+            "Кстати, подписаться на напоминания вы можете уже сейчас — "
+            "отправьте мне код события или ссылку <code>ev_...</code>, либо нажмите /my."
+        )
     return (
-        "⛔️ Вы не являетесь администратором этого бота, поэтому создавать события "
+        "⛔️ Вы не являетесь организатором этого бота, поэтому создавать события "
         "в нём нельзя.\n\n"
         f"🆔 Ваш Telegram ID: <code>{user_id}</code>\n"
-        "Передайте его владельцу этого бота — он добавит вас в список ADMIN_IDS, "
-        "и вы сможете создавать события здесь.\n\n"
-        "💡 Либо разверните своего бота — это бесплатно и занимает пару минут:\n"
+        "Бот привязан ровно к одному организатору — он зарегистрирован по секретному "
+        "коду и больше не открывается для новых.\n\n"
+        "💡 Разверните своего бота — это бесплатно и занимает пару минут:\n"
         f"📦 Репозиторий: <a href=\"{html.escape(REPO_URL, quote=True)}\">event-reminder-bot</a>\n"
         "📖 Инструкция: README → раздел «🚀 Быстрый запуск своего бота»\n\n"
         "Кстати, подписаться на напоминания вы можете уже сейчас — "
@@ -1513,9 +1626,9 @@ def _not_admin_message(user_id: int) -> str:
 async def cmd_whoami(message: Message) -> None:
     if message.from_user is None:
         return
-    if message.from_user.id in config.ADMIN_IDS:
+    if _is_admin(message.from_user.id):
         await message.answer(
-            f"✅ Вы администратор этого бота.\nВаш ID: <code>{message.from_user.id}</code>",
+            f"✅ Вы организатор этого бота.\nВаш ID: <code>{message.from_user.id}</code>",
             parse_mode=ParseMode.HTML,
         )
     else:
@@ -1536,6 +1649,14 @@ async def main() -> None:
         raise SystemExit("BOT_TOKEN не задан. Скопируйте .env.example в .env и заполните его.")
 
     await db.init_db()
+    await load_organizers()
+    if _organizers:
+        logger.info("Организатор загружен: user_id=%s", sorted(_organizers))
+    else:
+        logger.warning(
+            "Организатор ещё не зарегистрирован: события создавать нельзя. "
+            "Владелец должен отправить боту /register <код из ORGANIZER_CODE>."
+        )
 
     # Прокси (если задан) — для всех запросов к Telegram API.
     session = (
