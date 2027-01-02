@@ -1,0 +1,50 @@
+name: Publish wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "wiki/**"
+      - ".github/workflows/wiki-publish.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # Wiki — отдельный git-репозиторий <repo>.wiki.git. Клонировать его нужно
+      # через GITHUB_TOKEN: у токена есть право contents:write на wiki форка/репо.
+      - name: Clone wiki repository
+        env:
+          WIKI_URL: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.wiki.git
+        run: |
+          if ! git clone "$WIKI_URL" wiki-repo; then
+            # Вики ещё никогда не создавали — репозиторий wiki отсутствует.
+            # Инициализируем локально и запушим: GitHub создаст репозиторий сам.
+            rm -rf wiki-repo
+            git init -b master wiki-repo
+            git -C wiki-repo remote add origin "$WIKI_URL"
+          fi
+
+      - name: Sync pages and push
+        run: |
+          # Копируем страницы из wiki/ в вики-репозиторий. Страницы, созданные
+          # напрямую в веб-интерфейсе вики, не удаляем — только перезаписываем
+          # совпадающие по имени.
+          cp -R wiki/. wiki-repo/
+          cd wiki-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Wiki is up to date"
+            exit 0
+          fi
+          git commit -m "Sync wiki from ${GITHUB_SHA:0:7}"
+          git push -u origin HEAD

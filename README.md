@@ -250,9 +250,16 @@ TELEGRAM_PROXY=socks5://login:password@127.0.0.1:1080
 ├── requirements-dev.txt   # pytest + pytest-asyncio
 ├── pytest.ini
 ├── tests/                 # юнит-тесты: парсинг, .ics, БД, планировщик, организаторы и приглашения
+├── wiki/                  # страницы вики: развёртывание и работа организатора
 ├── .env.example
 └── .github/workflows/docker-build.yml   # CI: тесты + сборка образа в GHCR
 ```
+
+> 📖 Инструкции для пользователей и организаторов — в [вики репозитория][wiki].
+> Страницы берутся из каталога `wiki/` и публикуются автоматически workflow
+> «Publish wiki» при каждом push в `main`.
+
+[wiki]: https://github.com/Vi3jo/event-reminder-bot/wiki
 
 ## Тесты
 
