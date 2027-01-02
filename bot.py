@@ -156,7 +156,11 @@ def parse_event_text(text: str) -> ParsedEvent:
     Бросает ValueError, если формат не распознан.
     """
     parts = [p.strip() for p in text.split("|")]
-    parts = [p for p in parts if p] or parts
+    # Хвостовые пустые поля отбрасываем, внутренние пустые сохраняют позиции:
+    # строка «дата | 90 | Название |  | Локация» (правку копируют из бота)
+    # должна разбираться без смещения полей.
+    while len(parts) > 1 and not parts[-1]:
+        parts.pop()
     if not parts or not parts[0]:
         raise ValueError("no parts")
 
@@ -210,6 +214,8 @@ def parse_event_text(text: str) -> ParsedEvent:
 
 # user_id -> event_id, который админ сейчас правит (в памяти: инстанс бота один).
 _EDIT_STATE: dict[int, str] = {}
+# user_id -> ключ поля, которое админ правит поштучно (см. _EDIT_FIELDS).
+_EDIT_FIELD_STATE: dict[int, str] = {}
 
 
 async def handle_admin_text(message: Message) -> None:
@@ -220,7 +226,11 @@ async def handle_admin_text(message: Message) -> None:
         return
     editing_id = _EDIT_STATE.get(message.from_user.id)
     if editing_id:
-        await _apply_event_edit(message, editing_id)
+        field = _EDIT_FIELD_STATE.get(message.from_user.id)
+        if field:
+            await _apply_field_edit(message, editing_id, field)
+        else:
+            await _apply_event_edit(message, editing_id)
         return
     # Админ мог прислать код события или ev_-ссылку (например, ответом на
     # «➕ Добавить напоминание») — подписываем, а не распознать как событие.
@@ -315,6 +325,8 @@ def _wizard_prompt(step: int, data: dict | None = None) -> str:
     prompts = [
         "🪄 <b>Мастер: новое событие</b> — шаг 1/6.\n\n"
         "📅 Введите дату и время начала в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>.\n"
+        f"Сегодня: <code>{datetime.now(config.DEFAULT_TZ):%Y-%m-%d}</code> — "
+        "нажмите, чтобы скопировать, и допишите время.\n"
         "Пример: <code>2027-01-15 19:00</code>\n\n"
         "Отмена в любой момент: /cancel или кнопка ❌ Отменить.",
         "📌 <b>Шаг 2/6.</b> Как называется событие? Пример: <code>Разбор проекта</code>\n\n"
@@ -368,6 +380,7 @@ async def on_wizard_button(message: Message) -> None:
         return
     # Правка и мастер одновременно несовместимы — одно гасит другое.
     _EDIT_STATE.pop(message.from_user.id, None)
+    _EDIT_FIELD_STATE.pop(message.from_user.id, None)
     _WIZARD_STATE[message.from_user.id] = {"step": 0, "data": {}}
     await message.answer(
         _wizard_prompt(0), parse_mode=ParseMode.HTML, reply_markup=_wizard_keyboard(0)
@@ -618,6 +631,24 @@ async def _apply_event_edit(message: Message, event_id: str) -> None:
     logger.info("Событие %s изменено: %s.", event_id, ", ".join(changed_fields))
 
     # Уведомляем подписчиков: что было и стало (каждое в своём часовом поясе).
+    notified = await _notify_subscribers_of_change(
+        message, event_id, old_event, new_row, parsed.starts_local
+    )
+    await message.answer(
+        f"✅ Событие изменено ({', '.join(changed_fields)}). "
+        f"Подписчиков уведомлено: {notified}."
+    )
+
+
+def _event_duration_min(event: dict) -> int:
+    duration = db.from_utc_str(event["ends_at_utc"]) - db.from_utc_str(event["starts_at_utc"])
+    return int(duration.total_seconds() // 60)
+
+
+async def _notify_subscribers_of_change(
+    message: Message, event_id: str, old_event: dict, new_row: dict, new_starts_local: datetime
+) -> int:
+    """Рассылает подписчикам «было/стало»; возвращает число доставленных."""
     old_tz = db.event_tz(old_event)
     new_tz = db.event_tz(new_row)
     old_start = db.from_utc_str(old_event["starts_at_utc"]).astimezone(old_tz)
@@ -626,7 +657,7 @@ async def _apply_event_edit(message: Message, event_id: str) -> None:
         "",
         f"📌 <b>{html.escape(new_row['title'])}</b>",
         f"🕒 Было: {old_start:%d.%m.%Y %H:%M} ({html.escape(old_tz.key)})",
-        f"     Стало: {parsed.starts_local:%d.%m.%Y %H:%M} ({html.escape(new_tz.key)})",
+        f"     Стало: {new_starts_local:%d.%m.%Y %H:%M} ({html.escape(new_tz.key)})",
     ]
     if new_row["location"]:
         change_lines.append(f"📍 {html.escape(new_row['location'])}")
@@ -641,16 +672,225 @@ async def _apply_event_edit(message: Message, event_id: str) -> None:
         except Exception:
             # Пользователь заблокировал бота — чистим строку подписки.
             await db.unsubscribe(event_id, subscriber_id)
+    return notified
 
-    await message.answer(
-        f"✅ Событие изменено ({', '.join(changed_fields)}). "
-        f"Подписчиков уведомлено: {notified}."
+
+def _event_copy_line(event: dict) -> str:
+    """Строка события в формате шаблона — её админ копирует и правит при необходимости.
+
+    Пустые необязательные поля сохраняют свои позиции (пустое между | |),
+    чтобы parse_event_text разобрал строку обратно без смещения.
+    """
+    tz = db.event_tz(event)
+    starts = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
+    parts = [
+        f"{starts:%Y-%m-%d %H:%M}",
+        str(_event_duration_min(event)),
+        event["title"],
+        event["description"],
+        event["location"],
+    ]
+    if event.get("tz"):
+        parts.append(event["tz"])
+    while len(parts) > 1 and not parts[-1]:
+        parts.pop()
+    return " | ".join(parts)
+
+
+_EDIT_FIELDS: dict[str, str] = {
+    "datetime": "📅 Дата/время",
+    "duration": "⏱ Длительность",
+    "title": "📌 Название",
+    "description": "📝 Описание",
+    "location": "📍 Локация",
+    "tz": "🌍 Часовой пояс",
+}
+
+
+def _render_edit_prompt(event: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Экран правки: копируемая строка события + кнопки поштучной правки полей."""
+    tz = db.event_tz(event)
+    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
+    text = (
+        "✏️ <b>Правка события</b>\n\n"
+        f"📌 <b>{html.escape(event['title'])}</b>\n"
+        f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})\n\n"
+        "Строка события — скопируйте, отредактируйте и отправьте одним сообщением:\n"
+        f"<code>{html.escape(_event_copy_line(event))}</code>\n\n"
+        "Или измените одно поле кнопкой. Подписчики получат уведомление об изменении.\n"
+        "Выйти — кнопка ниже или /cancel_edit."
     )
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📅 Дата/время", callback_data="edit_field:datetime"),
+                InlineKeyboardButton(text="⏱ Длительность", callback_data="edit_field:duration"),
+            ],
+            [
+                InlineKeyboardButton(text="📌 Название", callback_data="edit_field:title"),
+                InlineKeyboardButton(text="📝 Описание", callback_data="edit_field:description"),
+            ],
+            [
+                InlineKeyboardButton(text="📍 Локация", callback_data="edit_field:location"),
+                InlineKeyboardButton(text="🌍 Часовой пояс", callback_data="edit_field:tz"),
+            ],
+            [InlineKeyboardButton(text="✖️ Отменить правку", callback_data="edit_abort")],
+        ]
+    )
+    return text, keyboard
+
+
+def _edit_field_question(event: dict, field: str) -> str:
+    """Вопрос о новом значении одного поля (как в мастере, но одно поле)."""
+    tz = db.event_tz(event)
+    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
+    current = {
+        "datetime": f"{starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})",
+        "duration": f"{_event_duration_min(event)} мин",
+        "title": html.escape(event["title"]),
+        "description": html.escape(event["description"]) or "не задано",
+        "location": html.escape(event["location"]) or "не задано",
+        "tz": html.escape(tz.key),
+    }[field]
+    hint = {
+        "datetime": "дату и время в формате <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>",
+        "duration": "целое число минут, например <code>90</code>",
+        "title": "новый текст названия",
+        "description": "новый текст или «-», чтобы очистить",
+        "location": "новый текст или «-», чтобы очистить",
+        "tz": "IANA-пояс, например <code>Europe/Berlin</code>, или «-» для пояса бота",
+    }[field]
+    extra = (
+        f"\nВремя будет отнесено к текущему поясу события ({html.escape(tz.key)})."
+        if field == "datetime"
+        else ""
+    )
+    return (
+        f"✏️ <b>Правка: {_EDIT_FIELDS[field]}</b>\n"
+        f"Сейчас: {current}\n\n"
+        f"Пришлите новое значение — {hint}.{extra}\n"
+        "Отмена: /cancel_edit."
+    )
+
+
+async def _apply_field_edit(message: Message, event_id: str, field: str) -> None:
+    """Применение нового значения одного поля события."""
+    if message.from_user is None:
+        return
+    user_id = message.from_user.id
+    text = (message.text or "").strip()
+    event = await db.get_event(event_id)
+    if event is None:
+        _EDIT_STATE.pop(user_id, None)
+        _EDIT_FIELD_STATE.pop(user_id, None)
+        await message.answer("🗑 Событие, которое вы хотели изменить, уже удалено или началось.")
+        return
+
+    error: str | None = None
+    new_row = dict(event)
+    new_starts_local: datetime | None = None
+    if field == "datetime":
+        starts_naive = _parse_datetime_lenient(text)
+        if starts_naive is None:
+            error = "Не смог распознать дату и время. Формат: <code>ГГГГ-ММ-ДД ЧЧ:ММ</code>."
+        else:
+            starts_local = starts_naive.replace(tzinfo=db.event_tz(event))
+            new_starts_local = starts_local
+            new_row["starts_at_utc"] = db.to_utc_str(starts_local.astimezone(timezone.utc))
+            new_row["ends_at_utc"] = db.to_utc_str(
+                (starts_local + timedelta(minutes=_event_duration_min(event))).astimezone(timezone.utc)
+            )
+    elif field == "duration":
+        if not re.fullmatch(r"\d{1,4}", text) or int(text) <= 0:
+            error = "Нужно целое число минут больше нуля, например <code>90</code>."
+        else:
+            starts_utc = db.from_utc_str(event["starts_at_utc"])
+            new_row["ends_at_utc"] = db.to_utc_str(starts_utc + timedelta(minutes=int(text)))
+    elif field == "title":
+        if not text or text in _WIZARD_SKIP:
+            error = "Название не может быть пустым."
+        elif len(text) > TITLE_MAX_LEN:
+            error = f"Название слишком длинное — лимит {TITLE_MAX_LEN} символов."
+        else:
+            new_row["title"] = text
+    elif field == "description":
+        if len(text) > DESCRIPTION_MAX_LEN:
+            error = f"Описание слишком длинное — лимит {DESCRIPTION_MAX_LEN} символов."
+        else:
+            new_row["description"] = "" if text in _WIZARD_SKIP else text
+    elif field == "location":
+        if len(text) > LOCATION_MAX_LEN:
+            error = f"Локация слишком длинная — лимит {LOCATION_MAX_LEN} символов."
+        else:
+            new_row["location"] = "" if text in _WIZARD_SKIP else text
+    elif field == "tz":
+        new_tz: ZoneInfo | None
+        if not text or text in _WIZARD_SKIP:
+            new_tz = config.DEFAULT_TZ
+            new_row["tz"] = ""
+        else:
+            try:
+                new_tz = ZoneInfo(text)
+                new_row["tz"] = text
+            except (KeyError, ValueError):
+                new_tz = None
+                error = f"Неизвестный часовой пояс «{html.escape(text)}». Пример: <code>Europe/Berlin</code>."
+        if new_tz is not None:
+            # То же настенное время, но в новом поясе.
+            old_starts = db.from_utc_str(event["starts_at_utc"]).astimezone(db.event_tz(event))
+            new_starts = old_starts.replace(tzinfo=new_tz)
+            new_starts_local = new_starts
+            new_row["starts_at_utc"] = db.to_utc_str(new_starts.astimezone(timezone.utc))
+            new_row["ends_at_utc"] = db.to_utc_str(
+                (new_starts + timedelta(minutes=_event_duration_min(event))).astimezone(timezone.utc)
+            )
+
+    if error:
+        await message.answer(
+            f"⚠️ {error}\n\n{_edit_field_question(event, field)}", parse_mode=ParseMode.HTML
+        )
+        return
+
+    if (
+        field in ("datetime", "tz")
+        and new_row["starts_at_utc"] <= db.utcnow_str()
+    ):
+        await message.answer("⏰ Начало события уже прошло — укажите будущие дату и время.")
+        return
+
+    if new_row == event:
+        _EDIT_FIELD_STATE.pop(user_id, None)
+        await message.answer("ℹ️ Ничего не изменилось — значение совпадает с текущим.")
+        await _answer_edit_menu(message, event_id)
+        return
+
+    await db.update_event(event_id, new_row)
+    if EVENT_SCHEDULER is not None:
+        EVENT_SCHEDULER.cancel_event(event_id)
+        EVENT_SCHEDULER.schedule_event(new_row)
+    _EDIT_FIELD_STATE.pop(user_id, None)  # поле обновлено, меню правки остаётся открытым
+    logger.info("Событие %s изменено (поле %s).", event_id, field)
+    if new_starts_local is None:
+        new_starts_local = db.from_utc_str(new_row["starts_at_utc"]).astimezone(db.event_tz(new_row))
+    notified = await _notify_subscribers_of_change(message, event_id, event, new_row, new_starts_local)
+    await message.answer(
+        f"✅ Поле «{_EDIT_FIELDS[field]}» обновлено. Подписчиков уведомлено: {notified}."
+    )
+    await _answer_edit_menu(message, event_id)
+
+
+async def _answer_edit_menu(message: Message, event_id: str) -> None:
+    """Показать экран правки заново (после изменения поля или возврата к меню)."""
+    event = await db.get_event(event_id)
+    if event is None:
+        return
+    text, keyboard = _render_edit_prompt(event)
+    await message.answer(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 
 @router.callback_query(F.data.startswith("edit:"))
 async def cb_edit_prompt(callback: CallbackQuery) -> None:
-    """Шаг правки: просим админа прислать событие заново в формате шаблона."""
+    """Экран правки: копируемая строка события + кнопки поштучной правки полей."""
     event_id = callback.data.split(":", 1)[1] if callback.data else ""
     if not _EVENT_ID_RE.fullmatch(event_id) or not _is_admin(callback.from_user.id if callback.from_user else None):
         await callback.answer("Недействительная команда.", show_alert=True)
@@ -662,34 +902,46 @@ async def cb_edit_prompt(callback: CallbackQuery) -> None:
         return
     if callback.from_user:
         _EDIT_STATE[callback.from_user.id] = event_id
+        _EDIT_FIELD_STATE.pop(callback.from_user.id, None)
         _WIZARD_STATE.pop(callback.from_user.id, None)  # правка и мастер несовместимы
-    tz = db.event_tz(event)
-    starts_local = db.from_utc_str(event["starts_at_utc"]).astimezone(tz)
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="✖️ Отменить правку", callback_data="edit_abort")]]
-    )
+    text, keyboard = _render_edit_prompt(event)
     if callback.message:
         try:
-            await callback.message.edit_text(
-                f"✏️ <b>Правка события</b>\n\n"
-                f"📌 <b>{html.escape(event['title'])}</b>\n"
-                f"🕒 {starts_local:%d.%m.%Y %H:%M} ({html.escape(tz.key)})\n\n"
-                "Пришлите событие заново в формате шаблона — можно изменить дату и время, "
-                "название, описание, локацию и часовой пояс. Подписчики получат уведомление "
-                "об изменении.\n"
-                "Чтобы выйти — кнопка ниже или /cancel_edit.",
-                parse_mode=ParseMode.HTML,
-                reply_markup=keyboard,
-            )
+            await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
         except Exception:
             pass
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("edit_field:"))
+async def cb_edit_field(callback: CallbackQuery) -> None:
+    """Админ выбрал поле для правки — задаём вопрос об одном значении."""
+    field = callback.data.split(":", 1)[1] if callback.data else ""
+    if (
+        field not in _EDIT_FIELDS
+        or callback.from_user is None
+        or not _is_admin(callback.from_user.id)
+    ):
+        await callback.answer("Недействительная команда.", show_alert=True)
+        return
+    event_id = _EDIT_STATE.get(callback.from_user.id)
+    event = await db.get_event(event_id) if event_id else None
+    if event is None:
+        _EDIT_STATE.pop(callback.from_user.id, None)
+        await callback.answer("Событие уже удалено.", show_alert=True)
+        return
+    _EDIT_FIELD_STATE[callback.from_user.id] = field
+    await callback.answer()
+    await callback.message.answer(
+        _edit_field_question(event, field), parse_mode=ParseMode.HTML
+    )
 
 
 @router.callback_query(F.data == "edit_abort")
 async def cb_edit_abort(callback: CallbackQuery) -> None:
     if callback.from_user:
         _EDIT_STATE.pop(callback.from_user.id, None)
+        _EDIT_FIELD_STATE.pop(callback.from_user.id, None)
     if callback.message:
         try:
             await callback.message.edit_text("✏️ Правка события отменена.")
@@ -703,6 +955,7 @@ async def cmd_cancel_edit(message: Message) -> None:
     if message.from_user is None:
         return
     if _EDIT_STATE.pop(message.from_user.id, None):
+        _EDIT_FIELD_STATE.pop(message.from_user.id, None)
         await message.answer("✏️ Правка события отменена.")
     else:
         await message.answer("Сейчас нет активной правки.")
